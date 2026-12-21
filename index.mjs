@@ -693,7 +693,7 @@ export default async function activate(ctx) {
     name: "blender_python",
     description:
       `Run Python in Blender (bpy) in your own cloud sandbox — the scene lives across calls for this task; the first call starts the sandbox (~2 s). Give inline \`code\`, or a \`script\` file from your workspace (a skill's <skill>/scripts/x.py, artifacts/..., or a file of your task's checkout) with \`argv\` — the script's folder, subfolders included, is uploaded next to it and it runs as __main__ with sys.argv = [script, *argv]. print() output and the full traceback come back.\n` +
-      `Timing — you never have to guess whether something fits: in the live scene the call waits up to ${syncS} s; if the code is still running then (a big render, a bake), it continues as a background job and you get its id — END your run, you will be woken with the result. For work you already know is long (renders from several angles, exports of many files, simulations), pass background=true: a separate Blender process runs on a copy of the current scene (scene="current", or "empty", or a .blend path in the sandbox) while the live scene stays free; it wakes you when done. The copy is taken when the live scene is free — if live code is still running, the background job starts after it (scene="empty" or a .blend starts at once). Every result reports elapsed seconds — note typical durations for next time.\n` +
+      `Timing — you never have to guess whether something fits: in the live scene the call waits up to ${syncS} s; if the code is still running then (a big render, a bake), it continues as a background job and you get its id — END your run, you will be woken with the result. For work that may be long (renders from several angles, exports of many files, simulations), pass background=true: a separate Blender process runs on a copy of the current scene (scene="current", or "empty", or a .blend path in the sandbox) while the live scene stays free. It too waits here up to ${syncS} s and answers like a live call when it finishes by then; only longer work detaches and wakes you when done. The copy is taken when the live scene is free — if live code is still running, the background job starts after it (scene="empty" or a .blend starts at once). Every result reports elapsed seconds — note typical durations for next time.\n` +
       `Write outputs under /work (e.g. /work/out/…), then blender_pull them into artifacts. Only the scene persists between calls, not Python variables; modules your script's folder provides are imported fresh on every run, so an edited helper takes effect.\n` +
       `The sandbox has no GPU: render with Cycles (low samples for previews); EEVEE is very slow here. In the live scene avoid edit mode (bpy.ops.object.mode_set(mode='EDIT')) — it has crashed the sandbox: build meshes with bmesh, edit armatures with background=true, scene="empty".\n` +
       `Look as you go: after each meaningful step (the blockout, proportions, a new part, UVs, the rig) take blender_preview from two or three angles and hold it against the reference before the next step — a mistake seen at the blockout costs one call, the same one found at the art gate costs a round.`,
@@ -774,6 +774,10 @@ export default async function activate(ctx) {
             scene: args.scene || "current",
             cwd: scriptPath ? path.posix.dirname(scriptPath) : "/work",
             label: args.script ? path.basename(String(args.script)) : "inline",
+            // a background job waits here like live code does: most finish in seconds (p90 7 s
+            // on one instance, 2026-12-21), and each that detached ended the agent's run and
+            // woke it again later — a whole new run for a 3-second export
+            sync_s: syncS,
           });
         } else {
           // modules the script's folder provides are imported fresh on every run: the live
@@ -992,7 +996,7 @@ export default async function activate(ctx) {
     description:
       "Look at the live scene: a quick Cycles CPU render saved into your artifacts and returned as a picture you see right away (its path too, to hand it over). " +
       'views: "camera" — the scene camera, or without one a three-quarter view framing everything — front / back / left / right / top (orthographic: proportions and silhouettes; those in one call share one scale, given in mm per px) / three_quarter; azimuth + elevation (+ lens) add "custom", a perspective view from any angle. ' +
-      "objects frames just those objects or collections (the rest stays in the picture). shading: clay (plain grey: form) or silhouette (black on white: outline). game_px renders that small and enlarges it with hard pixels: how the asset reads at game size. A few seconds per view at 800 px; the scene's camera, materials and world stay as they were. " +
+      "objects frames just those objects or collections (the rest stays in the picture). shading: clay (the default — plain grey: form, the right look for checking a model) or silhouette (black on white: outline); material only to see textures and the scene's own lights, e.g. before handing over. Do not set up lights or Cycles samples in your own scripts to check a model — that is what this is for. game_px renders that small and enlarges it with hard pixels: how the asset reads at game size. A few seconds per view at 800 px; the scene's camera, materials and world stay as they were. " +
       `reference measures the model against one orthographic view of a reference sheet in world units, nothing re-centred or re-scaled: reference: ${REF_EXAMPLE} → a diff picture with IoU and cm for height, centre offset and width by band. The crop is that one view on plain background (labels, rulers and ground lines count as figure). ` +
       "Use it after every meaningful step from two or three angles (e.g. three_quarter, front, right), not only before handing over.",
     schema: {
@@ -1000,7 +1004,7 @@ export default async function activate(ctx) {
       azimuth: z.number().optional().describe('degrees around the subject for the "custom" view: 0 front (camera at -Y), 90 right (+X), 180 back, -90 left'),
       elevation: z.number().optional().describe("custom view: degrees above the horizon, -90…90 (negative: from below); default 0"),
       lens: z.number().optional().describe("custom view focal length in mm, default 50"),
-      shading: z.enum(SHADINGS).optional().describe("material (default), clay or silhouette"),
+      shading: z.enum(SHADINGS).optional().describe("clay (default), silhouette, or material (textures and the scene's lights)"),
       game_px: z.number().optional().describe("render with this longest side, then enlarge with hard pixels to about max_size: e.g. 64 for an icon, 256 for a sprite"),
       objects: z
         .array(z.string())
@@ -1040,7 +1044,9 @@ export default async function activate(ctx) {
         // everything about the arguments is checked before the sandbox starts
         const ref = args.reference != null && args.reference !== "" ? referenceOf(args.reference) : null;
         const refFiles = ref ? { image: refFile(call, ref.image), mask: ref.mask ? refFile(call, ref.mask) : null } : null;
-        const shading = args.shading ?? "material";
+        // a check looks at form: clay unless the materials are what is being looked at (2026-12-21:
+        // 170 of 197 previews on four instances were material, and scripts lit scenes to check shapes)
+        const shading = args.shading ?? "clay";
         if (!SHADINGS.includes(shading)) return text(`error: shading is one of ${SHADINGS.join(", ")}`);
         let views = [...new Set(parseList(args.views))];
         const unknown = views.filter((v) => !VIEW_NAMES.includes(v));
