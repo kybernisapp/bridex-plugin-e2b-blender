@@ -1212,7 +1212,7 @@ export default async function activate(ctx) {
   register({
     name: "blender_tool",
     description:
-      "Call one tool of the MCP for Blender server in your sandbox by name: get_scene_info, get_object_info {object_name}, bpy_api_lookup {query}, describe_node_type {bl_idname}, search_polyhaven_assets / download_polyhaven_asset / set_texture (free Poly Haven HDRIs, textures, models), search_sketchfab_models / download_sketchfab_model, and more. Python work goes through blender_python.",
+      "Call one tool of the MCP for Blender server (2.7) in your sandbox by name: get_scene_info {root?, query?} (one line per object, drill down), search_assets {query, source: \"polyhaven\"|\"sketchfab\"|\"polypizza\"} and import_asset (Poly Haven — free HDRIs, textures, models; Sketchfab and Poly Pizza — need their keys), look (here, without a viewport, every shading but rendered is the same Cycles preview through the camera; rendered is EEVEE on the CPU, ~30 s — blender_preview and model_look are the quicker eyes), get_addon_status. generate_3d, rig_model and the image/video/cloud-render tools need the user's own keys in the sandbox, which it does not have — for generation use Bridex's own tools (Tripo, fal). Python work goes through blender_python; to check a model, export it (glTF) and use model_look.",
     schema: { name: z.string(), args: z.string().optional().describe("JSON object of the tool's arguments") },
     async handler(args, call) {
       try {

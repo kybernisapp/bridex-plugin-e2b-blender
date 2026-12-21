@@ -11,8 +11,8 @@ import { Template, waitForPort } from "e2b";
  * team, so it cannot be built once for everybody.
  */
 
-export const BLENDER = "5.2.2";
-export const MCP_FOR_BLENDER = "2.1.0";
+export const BLENDER = "5.3.1";
+export const MCP_FOR_BLENDER = "2.7.0";
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const FILES = ["headless.py", "serve.py", "bridex_api.py", "start.sh"];
 

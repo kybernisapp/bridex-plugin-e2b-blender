@@ -20,6 +20,7 @@ PREVIEW_SAMPLES (16), PREVIEW_THREADS (0 = all cores).
 """
 import glob
 import importlib.util
+import inspect
 import math
 import os
 import socket
@@ -75,7 +76,10 @@ class HeadlessServer(addon.BlenderMCPServer):
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.socket.bind((self.host, self.port))
         self.socket.listen(5)
-        self.server_thread = threading.Thread(target=self._server_loop, daemon=True)
+        # 2.7 takes the listening socket (a loop that outlived a restart must not serve the new one);
+        # 2.1 read self.socket itself
+        takes_listener = "listener" in inspect.signature(self._server_loop).parameters
+        self.server_thread = threading.Thread(target=self._server_loop, args=(self.socket,) if takes_listener else (), daemon=True)
         self.server_thread.start()
         print(f"headless BlenderMCP listening on {self.host}:{self.port}", flush=True)
 
