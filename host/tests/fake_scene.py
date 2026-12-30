@@ -119,6 +119,7 @@ class FakeLauncher:
         self.calls = []
         self.scenes = {}
         self.sizes = {}
+        self.folders = {}  # GB on disk, or an exception
         self.renders = 0
         self.start_error = self.stop_error = self.cleanup_error = None
         self.on_cleanup = lambda: None
@@ -143,6 +144,13 @@ class FakeLauncher:
 
     def size_gb(self, scene_id):
         return self.sizes.get(scene_id, 1.0)
+
+    def disk_gb(self, scene_id):
+        self.calls.append(("disk_gb", scene_id))
+        folder = self.folders.get(scene_id, 1.0)
+        if isinstance(folder, Exception):
+            raise folder
+        return folder
 
     def cpu_renders(self):
         return self.renders

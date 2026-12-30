@@ -13,6 +13,7 @@ class Limits:
     long_call_s: int = 30  # a live call running longer than this counts as a job
     min_free_open_pct: int = 20
     min_disk_gb: int = 50
+    evict_disk_gb: int = 25  # free disk space that starts eviction, the largest folder first
     scene_max_gb: float = 10
     evict_below_pct: int = 10  # free memory that starts eviction
     evict_until_pct: int = 20  # and the level it goes on to
@@ -37,6 +38,11 @@ def refuse_reason(scenes: int, jobs: int, free_pct: float, disk_gb: float, limit
     if disk_gb < limits.min_disk_gb:
         return "low disk space"
     return None
+
+
+def disk_is_low(free_gb: float, closing: set[str], limits: Limits) -> bool:
+    """Must a scene go for its folder? One at a time, as for memory."""
+    return free_gb < limits.evict_disk_gb and not closing
 
 
 def evictions(sizes_gb: dict[str, float], closing: set[str], free_pct: float, limits: Limits,

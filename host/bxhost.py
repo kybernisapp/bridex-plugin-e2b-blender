@@ -22,6 +22,7 @@ import hmac
 import http.client
 import json
 import logging
+import logging.handlers
 import math
 import re
 import resource
@@ -39,9 +40,9 @@ from pathlib import Path
 from typing import NamedTuple, Protocol
 
 if __package__:
-    from .limits import Limits, busy_jobs, evictions, refuse_reason
+    from .limits import Limits, busy_jobs, disk_is_low, evictions, refuse_reason
 else:  # run as a script
-    from limits import Limits, busy_jobs, evictions, refuse_reason
+    from limits import Limits, busy_jobs, disk_is_low, evictions, refuse_reason
 
 log = logging.getLogger("bxhost")
 
@@ -57,6 +58,7 @@ SILENT_CHECKS = 3  # unanswered checks in a row that mean Blender stopped
 LOCAL_SHORTAGE = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL}
 STOP_TRIES = 3
 STOP_RETRY_S = 1
+FOLDERS_WAIT_S = 30  # for the sizes of the scenes' folders
 STOP_WAIT_S = 10  # the check loop goes on after this, the stop too
 SHUTDOWN_WAIT_S = 15  # launchd kills the service after 20
 CLIENT_TIMEOUT_S = 60  # a client that neither sends nor takes data
@@ -67,6 +69,7 @@ MAX_STRANGERS = 64  # connections that have not shown a key yet
 KEY_WAIT_S = 10  # from connecting to a valid key
 STRANGER_DRAIN_S = 1
 MAX_FILES = 4096
+LOG_BYTES, LOG_FILES = 10 << 20, 5
 BUFFER = 64 * 1024
 MAX_JSON = 64 * 1024
 MAX_JOBS_JSON = 8 << 20
@@ -86,6 +89,7 @@ class Launcher(Protocol):
     def start(self, scene_id: str, api_port: int, mcp_port: int, blender_port: int) -> None: ...
     def stop(self, scene_id: str) -> None: ...  # processes and folder; may come again, and while start() still waits
     def size_gb(self, scene_id: str) -> float: ...
+    def disk_gb(self, scene_id: str) -> float: ...  # its folder; asked only when the disk is low
     def cpu_renders(self) -> int: ...  # by all scenes since the service started
     def cleanup(self) -> None: ...  # what the last run left behind
     def warm_up(self) -> None: ...  # what no scene has to repeat; may take minutes, no scene opens before its end
@@ -95,7 +99,9 @@ class Launcher(Protocol):
 class Probe(Protocol):
     def free_pct(self) -> float: ...
     def disk_gb(self) -> float: ...
-    def isolation_problem(self) -> str | None: ...  # asked at start, then hourly, or every minute while there is a problem
+    # what a scene reaches although it must not; an exception when that could not be found out.
+    # Asked at start, then hourly, or every minute while there is a problem
+    def isolation_problem(self) -> str | None: ...
 
 
 class Answer(Exception):
@@ -184,6 +190,7 @@ class Host:
         self.closed: dict[str, Closed] = {}
         self.clean = self.recovering = self.shutting_down = False
         self.problem: str | None = "the isolation check has not run yet"
+        self.hole = False  # the problem is a proven one
         self.warming: str | None = None  # why scenes still wait for warm_up()
         # measured by tick(), so that no request waits for them
         self.free_pct: float | None = None
@@ -336,14 +343,43 @@ class Host:
         in_parallel(self._stop, due, STOP_WAIT_S)
         in_parallel(self._try_stop, stuck, STOP_WAIT_S)
         self._check_memory()
+        self._check_disk()
+        self._close_exposed()
         self._check_scenes()
         self.cpu_renders = self._ask("counter of CPU renders", self.launcher.cpu_renders, self.cpu_renders)
 
     def check_isolation(self) -> None:
-        problem = self._ask("isolation check", self.probe.isolation_problem, "the isolation check failed")
+        try:
+            problem = self.probe.isolation_problem()
+            self.hole = bool(problem)
+        except Exception as e:  # noqa: BLE001 - not a hole, but no proof that there is none
+            problem, self.hole = f"isolation is not proved: {one_line(e)}", False
         if problem and problem != self.problem:
             log.error("no new scenes: %s", one_line(problem))
         self.problem = problem
+        self._close_exposed()
+
+    def _close_exposed(self) -> None:
+        """Every tick, too: a scene may have been starting when the hole was found."""
+        if self.hole:
+            with self.lock:
+                for scene in self.scenes.values():
+                    self._close(scene, "isolation failed")
+
+    def _check_disk(self) -> None:
+        with self.lock:
+            leaving, up = self._leaving(), [s for s in self.scenes.values() if s.status == "up"]
+        if self.disk_gb is None or not up or not disk_is_low(self.disk_gb, leaving, self.limits):
+            return
+        # a folder that cannot be measured in time is probably the one
+        sizes = {s.id: math.inf for s in up}
+
+        def measure(scene: Scene) -> None:
+            sizes[scene.id] = self._ask("size of a folder", lambda: self.launcher.disk_gb(scene.id), math.inf)
+
+        in_parallel(measure, up, FOLDERS_WAIT_S)
+        with self.lock:
+            self._close(max(up, key=lambda s: sizes[s.id]), "low disk space")
 
     def _check_memory(self) -> None:
         free = self.free_pct = self._ask("free memory", self.probe.free_pct)
@@ -356,9 +392,7 @@ class Host:
             self.recovering = False
         with self.lock:
             live = [s.id for s in self.scenes.values() if s.status in LIVE]
-            now = self.clock()
-            leaving = {s.id for s in self.scenes.values()
-                       if s.status == "closing" or s.status == "stopping" and now < s.stuck_from}
+            leaving = self._leaving()
         sizes = {sid: self._ask("size of a scene", lambda: self.launcher.size_gb(sid), 0) for sid in live}
         stop = []
         for sid, at_once in evictions(sizes, leaving, free, self.limits, self.recovering):
@@ -371,10 +405,8 @@ class Host:
                 if at_once:
                     self._mark(scene, scene.reason or reason)
                     stop.append(scene)
-                elif scene.status == "up":
-                    scene.status, scene.reason = "closing", reason
-                    scene.close_at = self.clock() + self.limits.evict_grace_s
-                    log.info("closing %s of %s: %s", sid, scene.owner, reason)
+                else:
+                    self._close(scene, reason)
         in_parallel(self._stop, stop, STOP_WAIT_S)
 
     def _check_scenes(self) -> None:
@@ -465,6 +497,19 @@ class Host:
             return True
 
     # the rest needs the lock
+
+    def _leaving(self) -> set[str]:
+        """Scenes whose memory and folder come back soon."""
+        now = self.clock()
+        return {s.id for s in self.scenes.values()
+                if s.status == "closing" or s.status == "stopping" and now < s.stuck_from}
+
+    def _close(self, scene: Scene, reason: str) -> None:
+        """The normal way to close an open scene: its Instance gets time to save it."""
+        if scene.status == "up":
+            scene.status, scene.reason = "closing", reason
+            scene.close_at = self.clock() + self.limits.evict_grace_s
+            log.info("closing %s of %s: %s", scene.id, scene.owner, reason)
 
     def _mark(self, scene: Scene, reason: str) -> bool:
         """The scene is closed for its Instance from now on. The caller stops it, once."""
@@ -770,9 +815,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
 
 
+def log_handler(file: str | None) -> logging.Handler:
+    if not file:
+        return logging.StreamHandler(sys.stdout)
+    return logging.handlers.RotatingFileHandler(file, maxBytes=LOG_BYTES, backupCount=LOG_FILES - 1)
+
+
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(asctime)s %(message)s")
     config = json.loads(Path(sys.argv[1]).read_text())
+    logging.basicConfig(level=logging.INFO, handlers=[log_handler(config.get("log_file"))], format="%(asctime)s %(message)s")
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)  # launchd gives 256
     if soft < min(MAX_FILES, hard):
         resource.setrlimit(resource.RLIMIT_NOFILE, (min(MAX_FILES, hard), hard))

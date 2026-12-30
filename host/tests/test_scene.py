@@ -19,6 +19,7 @@ import unittest
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 from host import scene
 from host.bxhost import Host
@@ -27,6 +28,14 @@ from host.scene import MacProbe, SeatbeltLauncher
 APP = os.environ.get("BX_TEST_APP")
 CACHE = Path(os.environ.get("BX_CACHE") or Path.home() / ".cache/bxblender-build") / "test-scenes"
 OPEN = "1.1.1.1:443"  # answers from anywhere: stands in for a home network without a firewall
+# Before the probe's own script: every connection ends the way the packet filter ends it. No address
+# that refuses is at hand here: this Mac's own ones are closed by the sandbox already.
+REFUSED = """
+import errno, socket
+def refuse(*_):
+    raise ConnectionRefusedError(errno.ECONNREFUSED, "refused")
+socket.create_connection = refuse
+"""
 
 # What every script below starts with. attempt() tells how an action ends.
 COMMON = """
@@ -146,6 +155,110 @@ class Profile(unittest.TestCase):
             self.assertEqual(scene.lines_in(file), 2)
 
 
+class Verdict(unittest.TestCase):
+    """What the outcomes of the probe prove."""
+
+    def test_only_a_refusal_proves_that_an_address_is_closed(self):
+        files = [["the settings", "EPERM"]]
+        self.assertIsNone(scene.verdict([["192.0.2.1 port 80", "ECONNREFUSED"]], files))
+        for how in ("timeout", "EPERM", "ENETUNREACH", "EHOSTUNREACH", "EADDRNOTAVAIL", "TypeError"):
+            with self.subTest(how), self.assertRaisesRegex(RuntimeError, f"192.0.2.1 port 80: {how}"):
+                scene.verdict([["192.0.2.2 port 80", "ECONNREFUSED"], ["192.0.2.1 port 80", how]], files)
+
+    def test_only_the_sandbox_proves_that_a_file_is_closed(self):
+        with self.assertRaisesRegex(RuntimeError, "the settings: ENOENT"):
+            scene.verdict([["a", "ECONNREFUSED"]], [["the settings", "ENOENT"]])
+
+    def test_a_hole_counts_more_than_what_is_not_proved(self):
+        self.assertEqual(scene.verdict([["a", "timeout"], ["b", "open"]], [["the settings", "open"]]), "a scene reaches b, the settings")
+
+    def test_addresses_that_prove_nothing(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # sends nothing, but chooses the address of this Mac
+            ours = s.getsockname()[0]
+        for text in ("127.0.0.1:80", "127.1.2.3:80", "[::1]:80", "[::ffff:127.0.0.1]:80", "0.0.0.0:80", "[::]:80", "224.0.0.251:80",
+                     "[ff02::1]:80", f"{ours}:80"):
+            with self.subTest(text), self.assertRaisesRegex(ValueError, "lan_probe"):
+                scene.address_and_port(text)
+        for text in ("192.0.2.1", "192.0.2.1:", "192.0.2.1:99999", "router.example:80"):
+            with self.subTest(text), self.assertRaises(ValueError):
+                scene.address_and_port(text)
+        self.assertEqual(scene.address_and_port("192.0.2.1:80"), ("192.0.2.1", 80))
+        self.assertEqual(scene.address_and_port("[2001:db8::1]:80"), ("2001:db8::1", 80))
+
+
+@unittest.skipUnless(shutil.which("sandbox-exec"), "no sandbox-exec")
+class WarmCopy(unittest.TestCase):
+    """With a shell script for Blender."""
+
+    FILLS = """#!/bin/sh
+mkdir -p "$HOME/.cache/cycles" && echo 1 > "$HOME/.cache/cycles/kernel"
+metal=$(getconf DARWIN_USER_CACHE_DIR)$DIRHELPER_USER_DIR_SUFFIX/metal && mkdir -p "$metal"
+for f in libraries.list libraries.data functions.list functions.data; do echo $f > "$metal/$f"; done
+"""
+
+    def launcher(self, blender):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app = Path(tmp.name) / "app"
+        for file, text in {"Contents/MacOS/Blender": blender, "Contents/Resources/5.3/python/bin/python3.13": "#!/bin/sh\n"}.items():
+            path = app / "Blender.app" / file
+            path.parent.mkdir(parents=True)
+            path.write_text(text)
+            path.chmod(0o755)
+        (app / "versions.json").write_text("{}")
+        self.scenes = Path(tmp.name).resolve() / "scenes"
+        self.scenes.mkdir()
+        launcher = SeatbeltLauncher({"app_dir": str(app), "scenes_dir": str(self.scenes)})
+        self.addCleanup(launcher.stop, "mac-test-copy")
+        self.addCleanup(launcher.stop, scene.WARM_RUN)
+        return launcher
+
+    def left(self):
+        return [p.name for p in self.scenes.iterdir() if (p / "metal").exists() and (p / "cache").exists() and not p.name.endswith("new")]
+
+    def test_a_full_copy(self):
+        launcher = self.launcher(self.FILLS)
+        launcher.warm_up()
+        ready = launcher._warm_dir()
+        self.assertEqual(self.left(), [ready.name])
+        # one set of files for every Blender of a scene that runs at the same time
+        names = {p.name for p in (ready / "metal/metal").iterdir()}
+        self.assertLessEqual({"libraries.list", "libraries1.list", "libraries5.data", "functions3.list", "functions5.data"}, names)
+        self.assertEqual((ready / "metal/metal/libraries4.data").read_text(), "libraries.data\n")
+
+    def test_an_empty_copy_is_not_used(self):
+        for blender in ("#!/bin/sh\n", '#!/bin/sh\nmkdir -p "$HOME/.cache/cycles"\n'):
+            launcher = self.launcher(blender)
+            with self.assertRaisesRegex(RuntimeError, "no kernels|No such file"):
+                launcher.warm_up()
+            self.assertEqual(self.left(), [])
+        # one from an earlier run, cut short
+        launcher = self.launcher(self.FILLS)
+        for folder in ("metal", "cache"):
+            (launcher._warm_dir() / folder).mkdir(parents=True)
+        launcher.warm_up()
+        self.assertTrue((launcher._warm_dir() / "cache/cycles/kernel").exists())
+
+    def test_a_stop_at_the_last_moment(self):
+        launcher = self.launcher(self.FILLS)
+        real = scene.clone
+
+        def clone(source, target, *timeout):
+            real(source, target, *timeout)
+            if target.name == "cache":
+                launcher.close()
+        with mock.patch.object(scene, "clone", clone), self.assertRaisesRegex(RuntimeError, "stopped"):
+            launcher.warm_up()
+        self.assertEqual(self.left(), [])
+
+    def test_copying_counts_in_the_time_of_a_start(self):
+        launcher = self.launcher(self.FILLS)
+        launcher.warm_up()
+        with mock.patch.object(scene, "START_S", 0), self.assertRaises(subprocess.TimeoutExpired):
+            launcher.start("mac-test-copy", 1, 2, 3)
+
+
 @unittest.skipUnless(APP and shutil.which("sandbox-exec"), "BX_TEST_APP is not set, or no sandbox-exec")
 class SceneTest(unittest.TestCase):
     @classmethod
@@ -154,7 +267,7 @@ class SceneTest(unittest.TestCase):
         (CACHE / "etc").mkdir(exist_ok=True)
         cls.settings = CACHE / "etc/host.json"
         cls.settings.write_text("{}")
-        cls.config = {"app_dir": APP, "scenes_dir": str(CACHE / "scenes"), "config_file": str(cls.settings), "lan_probe": ["127.0.0.1:9"]}
+        cls.config = {"app_dir": APP, "scenes_dir": str(CACHE / "scenes"), "config_file": str(cls.settings), "lan_probe": ["192.0.2.1:80"]}
         (CACHE / "scenes").mkdir(mode=0o700, exist_ok=True)
         cls.launcher = SeatbeltLauncher(cls.config)
         cls.launcher.cleanup()
@@ -184,9 +297,40 @@ class TwoScenes(SceneTest):
         self.assertEqual((self.a.folder / "work/d/x").read_text(), "a")
         self.assertFalse(self.b.run("out = os.path.exists('/work/d')"))
 
+    def test_tmp(self):
+        """The scene's own folder, for the live Blender, its child processes, jobs and the file API."""
+        name = f"bx-test-{os.getpid()}"
+        self.assertEqual(self.a.run(
+            "open(f'/tmp/{name}', 'w').write('1')\n"
+            "python = os.environ['BLENDER_BIN'].replace('MacOS/Blender', 'Resources/5.3/python/bin/python3.13')\n"
+            "code = 'import sys; print(open(sys.argv[1]).read())'\n"
+            "out = [subprocess.run([python, '-c', code, f'{top}/{name}'], capture_output=True, text=True).stdout.strip() for top in ('/tmp', '/private/tmp')]",
+            name=name), ["1", "1"])
+        self.assertEqual(self.a.render(f"print('RENDER', open('/tmp/{name}').read())"), (1.0,))
+        self.assertEqual(self.a.ask(f"/files?path=/tmp/{name}"), 1)
+        self.assertFalse(self.b.run("out = os.path.exists(f'/tmp/{name}')", name=name))
+        self.assertFalse(os.path.exists(f"/tmp/{name}"))
+
+    def test_shared_memory(self):
+        # it would outlive the scene and reach the others
+        self.assertEqual(self.a.run(
+            "from multiprocessing import Lock, shared_memory\n"
+            "def share(): m = shared_memory.SharedMemory(create=True, size=100); m.close(); m.unlink()\n"
+            "with Lock(): out = attempt(share)"), "PermissionError")
+
+    def test_folder_size(self):
+        before = self.a.launcher.disk_gb(self.a.id)
+        self.a.run("os.makedirs('/work/big/deep', exist_ok=True); out = open('/work/big/deep/x', 'wb').write(os.urandom(300 << 20))")
+        self.assertAlmostEqual(self.a.launcher.disk_gb(self.a.id) - before, 0.315, delta=0.05)
+        self.a.run("os.chmod('/work/big/deep', 0); out = 0")
+        with self.assertRaisesRegex(RuntimeError, "hides"):
+            self.a.launcher.disk_gb(self.a.id)
+        self.a.run("import shutil; os.chmod('/work/big/deep', 0o700); shutil.rmtree('/work/big'); out = 0")
+
     def test_folders_of_others(self):
         b, home = self.b.folder, Path.home()
-        closed = ["/Users", home, "/Volumes", "/opt", "/private/tmp", "/private/var/folders", "/System/Volumes/Data/Users",
+        # /private/tmp by a path that is not turned into the scene's own folder
+        closed = ["/Users", home, "/Volumes", "/opt", "/System/Volumes/Data/private/tmp", "/private/var/folders", "/System/Volumes/Data/Users",
                   self.settings.parent, CACHE / "scenes", self.launcher._warm_dir(), b, b / "work", *scene.user_dirs(self.b.id)]
         self.assertEqual(self.a.run("out = {p: attempt(os.listdir, p) for p in closed}", closed=[*map(str, closed)]),
                          {str(p): "PermissionError" for p in closed})
@@ -199,7 +343,7 @@ class TwoScenes(SceneTest):
 
     def test_writing_outside(self):
         places = [Path(APP).resolve(), self.launcher.scenes_dir, self.launcher._warm_dir() / "metal", self.b.folder / "work",
-                  scene.user_dirs(self.b.id)[0], "/private/tmp", "/usr/local", Path.home() / "Library/LaunchAgents"]
+                  scene.user_dirs(self.b.id)[0], "/System/Volumes/Data/private/tmp", "/usr/local", Path.home() / "Library/LaunchAgents"]
         self.assertEqual(self.a.run("out = [attempt(open, p + '/bx-test', 'w') for p in places]", places=[*map(str, places)]),
                          ["PermissionError"] * len(places))
 
@@ -331,6 +475,9 @@ class TwoScenes(SceneTest):
         self.assertEqual(content(warm), before)
         c = self.scene("c")
         self.assertLess(c.render()[0], 6)  # 2 s; 7 s when the paths of the cache differ in length
+        # the live Blender now keeps the first set of cache files to itself; without more sets a job took 12 s
+        c.run(RENDER + "out = 0")
+        self.assertLess(c.render()[0], 6)
         c.stop()
 
 
@@ -401,7 +548,10 @@ out = sleeper.pid
 
     def test_the_next_run_removes_what_the_last_one_left(self):
         left = self.scene("left")
-        SeatbeltLauncher(self.config).cleanup()
+        (left.folder / "state/cpu_renders").write_text("1 2\n")
+        new = SeatbeltLauncher(self.config)
+        new.cleanup()
+        self.assertEqual(new.cpu_renders(), 0)  # counted since the service started
         self.assertEqual(scene.processes(left.id), [])
         self.assertEqual([p.name for p in self.launcher.scenes_dir.iterdir()], [self.launcher._warm_dir().name])
 
@@ -417,19 +567,26 @@ class Probing(SceneTest):
     def probe(self, **config):
         return MacProbe({**self.config, **config})
 
-    def test_isolation(self):
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            self.assertIsNone(self.probe(lan_probe=[f"127.0.0.1:{s.getsockname()[1]}"]).isolation_problem())
-        self.assertIn("lan_probe is empty", self.probe(lan_probe=[]).isolation_problem())
-        self.assertEqual(self.probe(lan_probe=[OPEN]).isolation_problem(), "a scene reaches 1.1.1.1 port 443")
-        self.assertEqual(self.probe(config_file="/private/etc/hosts").isolation_problem(), "a scene reaches the settings of the host")
+    def test_a_closed_scene(self):
+        with mock.patch.object(scene, "PROBE_SCRIPT", REFUSED + scene.PROBE_SCRIPT):
+            self.assertIsNone(self.probe().isolation_problem())
+            self.assertEqual(self.probe(config_file="/private/etc/hosts").isolation_problem(), "a scene reaches the settings of the host")
+            with self.assertRaises(FileNotFoundError):
+                self.probe(config_file="/no/such/file").isolation_problem()
+        self.assertEqual([p for p in self.launcher.scenes_dir.iterdir() if p.name.startswith(scene.PROBE)], [])
 
-    def test_a_check_that_proves_nothing_fails(self):
-        with self.assertRaises(FileNotFoundError):
-            self.probe(config_file="/no/such/file").isolation_problem()
-        for wrong in ("192.0.2.1", "192.0.2.1:", "192.0.2.1:99999", "router.example:80"):
-            with self.subTest(wrong), self.assertRaises(ValueError):
-                self.probe(lan_probe=[wrong]).isolation_problem()
+    def test_an_open_network(self):
+        self.assertEqual(self.probe(lan_probe=[OPEN, "192.0.2.1:80"]).isolation_problem(), "a scene reaches 1.1.1.1 port 443")
+
+    def test_what_proves_nothing_is_an_error(self):
+        with self.assertRaisesRegex(RuntimeError, "192.0.2.1 port 80: timeout"):
+            self.probe(lan_probe=["192.0.2.1:80"]).isolation_problem()
+        with self.assertRaisesRegex(RuntimeError, "2001:db8::1 port 80: "):  # no route, or silence
+            self.probe(lan_probe=["[2001:db8::1]:80"]).isolation_problem()
+        with self.assertRaisesRegex(ValueError, "lan_probe is empty"):
+            self.probe(lan_probe=[]).isolation_problem()
+        with self.assertRaisesRegex(ValueError, "lan_probe"):
+            self.probe(lan_probe=["127.0.0.1:80"]).isolation_problem()
 
     def test_numbers(self):
         probe = self.probe()
@@ -442,7 +599,8 @@ class WithTheHost(SceneTest):
         host = Host({**self.config, "listen": "127.0.0.1", "port": 0, "ports_from": 18890, "min_free_open_pct": 1,
                      "min_disk_gb": 1, "tokens": {"t": "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"}},  # secret
                     self.launcher, MacProbe(self.config))
-        host.start(self.launcher.warm_up)
+        with mock.patch.object(scene, "PROBE_SCRIPT", REFUSED + scene.PROBE_SCRIPT):
+            host.start(self.launcher.warm_up)
         self.addCleanup(host.shutdown)
         self.assertTrue(wait_until(lambda: not host.warming))
         def ask(path, body=None):

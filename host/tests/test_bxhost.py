@@ -284,7 +284,7 @@ class Opening(HostTest):
         self.assertEqual((health["accepting"], health["reason"]), (False, "a scene reached 192.0.2.1:80"))
         self.probe.problem = OSError("sandbox-exec")
         self.host.check_isolation()
-        self.assertEqual(self.open(), (503, {"reason": "the isolation check failed"}))
+        self.assertEqual(self.open(), (503, {"reason": "isolation is not proved: sandbox-exec"}))
         self.probe.problem = None
         self.host.check_isolation()
         self.scene()
@@ -468,6 +468,59 @@ class Memory(HostTest):
         self.host.tick()
         self.assertEqual(self.status(self.small), "closing")
         self.launcher.stop_error = None
+
+    def test_the_largest_folder_goes_when_the_disk_is_low(self):
+        self.launcher.folders = {self.small: 30.0, self.big: 3.0}
+        self.probe.disk = 25.0
+        self.host.tick()
+        self.assertNotIn("disk_gb", [name for name, _ in self.launcher.calls])  # measuring takes time
+        self.probe.disk = 24.0
+        self.host.tick()
+        self.assertEqual(self.ask("GET", f"/scenes/{self.small}"), (200, {
+            "id": self.small, "status": "closing", "reason": "low disk space", "expires_at": self.now + 120}))
+        self.host.tick()
+        self.assertEqual(self.status(self.big), "up")  # one at a time
+        self.now += 120
+        self.host.tick()
+        self.assertEqual(self.status(self.small), (410, "low disk space"))
+        self.assertEqual(self.status(self.big), "closing")  # the disk is still low
+
+    def test_a_folder_that_cannot_be_measured_counts_as_the_largest(self):
+        self.launcher.folders = {self.small: TimeoutError("du"), self.big: 90.0}
+        self.probe.disk = 10.0
+        self.host.tick()
+        self.assertEqual((self.status(self.small), self.status(self.big)), ("closing", "up"))
+
+    def test_a_hole_closes_the_open_scenes(self):
+        self.probe.problem = "a scene reaches 192.0.2.1 port 80"
+        self.host.check_isolation()
+        for sid in (self.small, self.big):
+            self.assertEqual(self.ask("GET", f"/scenes/{sid}"), (200, {
+                "id": sid, "status": "closing", "reason": "isolation failed", "expires_at": self.now + 120}))
+        self.assertEqual(self.open(), (503, {"reason": "a scene reaches 192.0.2.1 port 80"}))
+        self.now += 120
+        self.host.tick()
+        self.assertEqual(self.status(self.small), (410, "isolation failed"))
+
+    def test_a_scene_that_was_starting_when_the_hole_was_found_closes_too(self):
+        self.launcher.gate.clear()
+        self.launcher.starting.clear()
+        with ThreadPoolExecutor(1) as pool:
+            opening = pool.submit(self.scene)
+            self.assertTrue(self.launcher.starting.wait(5))
+            self.probe.problem = "a hole"
+            self.host.check_isolation()
+            self.launcher.gate.set()
+            late = opening.result()
+        self.host.tick()
+        self.assertEqual(self.status(late), "closing")
+
+    def test_an_unproved_isolation_closes_nothing(self):
+        self.probe.problem = OSError("192.0.2.1 port 80: timeout")
+        self.host.check_isolation()
+        self.host.tick()
+        self.assertEqual((self.status(self.small), self.status(self.big)), ("up", "up"))
+        self.assertEqual(self.open(), (503, {"reason": "isolation is not proved: 192.0.2.1 port 80: timeout"}))
 
     def test_no_time_left(self):
         self.probe.free = 4.0
@@ -783,7 +836,13 @@ class Script(HostTest):
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
         files = int(process.stdout.readline().split()[1])
-        self.assertIn("listening", process.stdout.readline())
+        if "log_file" in self.config:
+            end = time.monotonic() + 5
+            while "listening" not in (Path(self.config["log_file"]).read_text() if Path(self.config["log_file"]).exists() else ""):
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.05)
+        else:
+            self.assertIn("listening", process.stdout.readline())
         self.addCleanup(setattr, self.host, "port", self.host.port)
         self.host.port = port
         return process, files
@@ -797,6 +856,27 @@ class Script(HostTest):
         said = process.stdout.read()
         self.assertIn(f"stopped {sid}", said)
         self.assertTrue(said.endswith("closed\n"), said)
+
+    def test_the_log_goes_to_a_file(self):
+        file = self.tmp / "log/host.log"
+        file.parent.mkdir()
+        self.config["log_file"] = str(file)
+        process, _ = self.run_script("-n 1024")
+        sid = self.scene()
+        process.send_signal(signal.SIGTERM)
+        process.wait(10)
+        self.assertIn(f"opened {sid}", file.read_text())
+        self.assertNotIn("opened", process.stdout.read())
+
+    def test_the_log_file_rotates(self):
+        file = self.tmp / "host.log"
+        with mock.patch.object(bxhost, "LOG_BYTES", 1000):
+            handler = bxhost.log_handler(str(file))
+        self.addCleanup(handler.close)
+        for n in range(500):
+            handler.emit(logging.LogRecord("bxhost", logging.INFO, "", 0, "line %d", (n,), None))
+        self.assertEqual(sorted(p.name for p in self.tmp.glob("host.log*")), ["host.log"] + [f"host.log.{n}" for n in range(1, 5)])
+        self.assertIn("line 499", file.read_text())
 
     def test_a_flood_without_a_key_closes_no_scene(self):
         self.run_script("-n 256")  # the hard limit too: it cannot be raised

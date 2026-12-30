@@ -4,7 +4,7 @@
 """
 import unittest
 
-from host.limits import Limits, busy_jobs, evictions, refuse_reason
+from host.limits import Limits, busy_jobs, disk_is_low, evictions, refuse_reason
 
 L = Limits()
 
@@ -28,6 +28,15 @@ class RefuseReason(unittest.TestCase):
 
     def test_low_disk_space(self):
         self.assertEqual(refuse_reason(1, 0, 80, 49, L), "low disk space")
+
+
+class DiskIsLow(unittest.TestCase):
+    def test_below_the_limit(self):
+        self.assertFalse(disk_is_low(25, set(), L))
+        self.assertTrue(disk_is_low(24.9, set(), L))
+
+    def test_waits_for_the_scene_that_is_closing(self):
+        self.assertFalse(disk_is_low(1, {"a"}, L))
 
 
 class BusyJobs(unittest.TestCase):
