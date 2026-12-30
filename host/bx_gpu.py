@@ -2,10 +2,11 @@
 
 Agents' scripts are written for a cloud sandbox without a GPU and ask for the CPU.
 Two things put a render on the GPU: Metal enabled in the Cycles preferences and the
-scene's own device. The device is switched when a render starts. Metal has to be on
-before that: enabled at the start of a render, it left Blender 5.2 on the CPU while
-scene.cycles.device said GPU. So Metal comes on when Blender starts and again after
-everything that resets the preferences, such as read_factory_settings.
+scene's own device. Metal comes on when Blender starts and again after everything
+that resets the preferences, such as read_factory_settings. When a render starts,
+the scene's device is switched, and Metal is turned on again if a script turned it
+off: Blender 5.3.1 still takes that into account for the same render, 5.2 did not.
+Only a render that cannot have Metal is left on the CPU, with a warning.
 
 Blender loads this file from a "startup" folder. With --factory-startup it skips
 the user's folder, so point BLENDER_SYSTEM_SCRIPTS at the folder that holds
@@ -55,7 +56,7 @@ def _loaded(*_):
 def _render_starts(scene, *_):
     if scene.render.engine != "CYCLES":
         return
-    if _metal_on():
+    if metal():
         scene.cycles.device = "GPU"
         return
     print("BX: this render runs on the CPU", flush=True)
