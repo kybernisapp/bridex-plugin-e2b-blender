@@ -687,6 +687,42 @@ class Starting(HostTest):
         self.assertEqual(self.launcher.calls.count(("cleanup", None)), 2)
 
 
+class WarmingUp(HostTest):
+    """The first scenes wait until the launcher has compiled what all of them need."""
+
+    def prepare(self):
+        self.constant(WARM_UP_RETRY_S=0.01)
+        self.go, self.outcomes, start = threading.Event(), [], self.host.start
+        self.addCleanup(self.go.set)
+        self.host.start = lambda: start(self.warm_up)
+
+    def warm_up(self):
+        self.go.wait(10)
+        if self.outcomes:
+            raise self.outcomes.pop(0)
+
+    def finish(self):
+        self.go.set()
+        end = time.monotonic() + 5
+        while self.host.warming and time.monotonic() < end:
+            time.sleep(0.01)
+
+    def test_no_scene_before_the_end(self):
+        health = self.health()
+        self.assertEqual((health["accepting"], health["reason"]), (False, "the host is warming up"))
+        self.assertEqual(self.open(), (503, {"reason": "the host is warming up"}))
+        self.finish()
+        self.assertEqual((self.health()["accepting"], self.health()["reason"]), (True, None))
+        self.scene()
+
+    def test_a_failure_is_logged_and_tried_again(self):
+        self.outcomes = [RuntimeError("no Metal device")]
+        self.finish()
+        self.assertTrue(self.health()["accepting"])
+        self.assertEqual(self.outcomes, [])
+        self.assertTrue([l for l in self.log.lines if "no Metal device" in l])
+
+
 class Stopping(HostTest):
     def test_shutdown_stops_every_scene_even_one_that_is_starting(self):
         up = self.scene()
@@ -729,6 +765,8 @@ class Script(HostTest):
             "    def size_gb(self, sid): return 1\n"
             "    def cpu_renders(self): return 0\n"
             "    def cleanup(self): pass\n"
+            "    def warm_up(self): pass\n"
+            "    def close(self): print('closed', flush=True)\n"
             "class MacProbe:\n"
             "    def __init__(self, config): pass\n"
             "    def free_pct(self): return 80\n"
@@ -756,7 +794,9 @@ class Script(HostTest):
         sid = self.scene()
         process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(10), 0)
-        self.assertIn(f"stopped {sid}", process.stdout.read())
+        said = process.stdout.read()
+        self.assertIn(f"stopped {sid}", said)
+        self.assertTrue(said.endswith("closed\n"), said)
 
     def test_a_flood_without_a_key_closes_no_scene(self):
         self.run_script("-n 256")  # the hard limit too: it cannot be raised

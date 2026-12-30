@@ -50,6 +50,7 @@ DAY_S = 24 * 3600
 TICK_S = 5
 ISOLATION_EVERY_S = 3600
 ISOLATION_RETRY_S = 60  # while there is a problem
+WARM_UP_RETRY_S = 300
 CHECK_TIMEOUT_S = 2  # for a scene to answer /health or /jobs
 SILENT_CHECKS = 3  # unanswered checks in a row that mean Blender stopped
 # the host itself is short of something: says nothing about the scene
@@ -87,6 +88,8 @@ class Launcher(Protocol):
     def size_gb(self, scene_id: str) -> float: ...
     def cpu_renders(self) -> int: ...  # by all scenes since the service started
     def cleanup(self) -> None: ...  # what the last run left behind
+    def warm_up(self) -> None: ...  # what no scene has to repeat; may take minutes, no scene opens before its end
+    def close(self) -> None: ...  # ends a warm_up() that still runs
 
 
 class Probe(Protocol):
@@ -181,6 +184,7 @@ class Host:
         self.closed: dict[str, Closed] = {}
         self.clean = self.recovering = self.shutting_down = False
         self.problem: str | None = "the isolation check has not run yet"
+        self.warming: str | None = None  # why scenes still wait for warm_up()
         # measured by tick(), so that no request waits for them
         self.free_pct: float | None = None
         self.disk_gb: float | None = None
@@ -189,7 +193,7 @@ class Host:
 
     # -- the service
 
-    def start(self) -> None:
+    def start(self, warm_up=None) -> None:
         self.server = Server(self.address, Handler, bind_and_activate=False)
         self.server.host = self
         # taken first: a second copy of the service must not clean up the scenes of the first
@@ -197,6 +201,9 @@ class Host:
         self.port = self.server.server_address[1]
         self.tick()
         self.check_isolation()
+        if warm_up:
+            self.warming = "the host is warming up"
+            threading.Thread(target=self._warm_up, args=(warm_up,), daemon=True).start()
         self.server.server_activate()
         # it looks every 0.1 s whether shutdown() was called
         threading.Thread(target=self.server.serve_forever, args=(0.1,), daemon=True).start()
@@ -210,6 +217,18 @@ class Host:
             except Exception as e:  # noqa: BLE001 - the loop protects the Mac, it must go on
                 log.error("check failed: %s: %s", type(e).__name__, one_line(e))
         self.shutdown()
+
+    def _warm_up(self, work) -> None:
+        while not self.shutting_down:
+            try:
+                work()
+            except Exception as e:  # noqa: BLE001 - without it renders would be slow or on the CPU
+                log.error("warming up failed: %s: %s", type(e).__name__, one_line(e))
+                self.warming = "warming up failed, the host will try again"
+                time.sleep(WARM_UP_RETRY_S)
+            else:
+                self.warming = None
+                return
 
     def watch_isolation(self, stop: threading.Event) -> None:
         while not stop.wait(ISOLATION_RETRY_S if self.problem else ISOLATION_EVERY_S):
@@ -476,6 +495,8 @@ class Host:
             return "leftovers of the last run are still there"
         if self.problem:
             return self.problem
+        if self.warming:
+            return self.warming
         if self.free_pct is None:
             return "free memory is unknown"
         if self.disk_gb is None:
@@ -761,9 +782,12 @@ def main() -> None:
         signal.signal(sig, lambda *_: threading.Thread(target=stop.set).start())
     from scene import MacProbe, SeatbeltLauncher
 
-    host = Host(config, SeatbeltLauncher(config), MacProbe(config))
-    host.start()
+    config["config_file"] = str(Path(sys.argv[1]).resolve())  # the probe tries to read it from a scene
+    launcher = SeatbeltLauncher(config)
+    host = Host(config, launcher, MacProbe(config))
+    host.start(launcher.warm_up)
     host.run(stop)
+    launcher.close()
 
 
 if __name__ == "__main__":
