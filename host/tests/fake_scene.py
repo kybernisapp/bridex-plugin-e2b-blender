@@ -70,6 +70,9 @@ class Handler(BaseHTTPRequestHandler):
                     size -= len(data)
             scene.files[query["path"][0]] = file
             return self.reply({"ok": size == 0})
+        if url.path == "/refuse":  # answers without reading the body, as bridex_api.py does
+            self.close_connection = True
+            return self.reply({"error": "absolute path required"}, 400)
         body = self.rfile.read(size)
         if url.path == "/files":
             file = scene.files[query["path"][0]]

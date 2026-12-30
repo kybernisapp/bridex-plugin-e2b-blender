@@ -16,6 +16,7 @@ Every request needs "Authorization: Bearer <key>". An Instance sees only its own
 503 {reason}: no room. 409 {reason}: other versions. 410 {reason}: the scene was closed
 within the last day. Times are Unix seconds. Standard library only.
 """
+import errno
 import hashlib
 import hmac
 import http.client
@@ -23,6 +24,7 @@ import json
 import logging
 import math
 import re
+import resource
 import secrets
 import signal
 import socket
@@ -31,7 +33,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import NamedTuple, Protocol
@@ -47,14 +49,23 @@ LOCAL = "127.0.0.1"
 DAY_S = 24 * 3600
 TICK_S = 5
 ISOLATION_EVERY_S = 3600
+ISOLATION_RETRY_S = 60  # while there is a problem
 CHECK_TIMEOUT_S = 2  # for a scene to answer /health or /jobs
 SILENT_CHECKS = 3  # unanswered checks in a row that mean Blender stopped
+# the host itself is short of something: says nothing about the scene
+LOCAL_SHORTAGE = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL}
 STOP_TRIES = 3
 STOP_RETRY_S = 1
 STOP_WAIT_S = 10  # the check loop goes on after this, the stop too
 SHUTDOWN_WAIT_S = 15  # launchd kills the service after 20
 CLIENT_TIMEOUT_S = 60  # a client that neither sends nor takes data
-DRAIN_S = 30
+DRAIN_S = 30  # reading the rest of a body after the answer
+# connections: a peer without a key must not use up the files and threads of the service
+MAX_CONNECTIONS = 512
+MAX_STRANGERS = 64  # connections that have not shown a key yet
+KEY_WAIT_S = 10  # from connecting to a valid key
+STRANGER_DRAIN_S = 1
+MAX_FILES = 4096
 BUFFER = 64 * 1024
 MAX_JSON = 64 * 1024
 MAX_JOBS_JSON = 8 << 20
@@ -81,7 +92,7 @@ class Launcher(Protocol):
 class Probe(Protocol):
     def free_pct(self) -> float: ...
     def disk_gb(self) -> float: ...
-    def isolation_problem(self) -> str | None: ...  # asked at start and once an hour
+    def isolation_problem(self) -> str | None: ...  # asked at start, then hourly, or every minute while there is a problem
 
 
 class Answer(Exception):
@@ -109,6 +120,9 @@ class Scene:
     jobs: int = 0
     silent: int = 0  # unanswered checks in a row
     checking: bool = False
+    stop_lock: threading.Lock = field(default_factory=threading.Lock)  # one stop() at a time
+    stop_failure: str | None = None
+    stuck_from: float = math.inf  # a stop that failed or takes too long: its memory does not come back soon
 
     @property
     def ends_at(self) -> float:
@@ -189,17 +203,17 @@ class Host:
         log.info("listening on %s:%s", self.address[0], self.port)
 
     def run(self, stop: threading.Event) -> None:
-        def isolation():
-            while not stop.wait(ISOLATION_EVERY_S):
-                self.check_isolation()
-
-        threading.Thread(target=isolation, daemon=True).start()
+        threading.Thread(target=self.watch_isolation, args=(stop,), daemon=True).start()
         while not stop.wait(TICK_S):
             try:
                 self.tick()
             except Exception as e:  # noqa: BLE001 - the loop protects the Mac, it must go on
                 log.error("check failed: %s: %s", type(e).__name__, one_line(e))
         self.shutdown()
+
+    def watch_isolation(self, stop: threading.Event) -> None:
+        while not stop.wait(ISOLATION_RETRY_S if self.problem else ISOLATION_EVERY_S):
+            self.check_isolation()
 
     def shutdown(self) -> None:
         with self.lock:
@@ -253,6 +267,8 @@ class Host:
                     scene.status, scene.expires_at = "up", self.clock() + seconds
                     log.info("opened %s for %s", scene.id, owner)
                     return {"id": scene.id, "expires_at": int(scene.expires_at)}
+        with self.lock:
+            self._mark(scene, reason)
         self._stop(scene)
         raise self._refused(owner, 503, reason)
 
@@ -297,7 +313,9 @@ class Host:
             self.closed = {sid: c for sid, c in self.closed.items() if now - c.at <= DAY_S}
             due = [s for s in self.scenes.values()
                    if s.status in LIVE and now >= s.ends_at and self._mark(s, s.reason or "idle")]
+            stuck = [s for s in self.scenes.values() if s.stop_failure and not s.stop_lock.locked()]
         in_parallel(self._stop, due, STOP_WAIT_S)
+        in_parallel(self._try_stop, stuck, STOP_WAIT_S)
         self._check_memory()
         self._check_scenes()
         self.cpu_renders = self._ask("counter of CPU renders", self.launcher.cpu_renders, self.cpu_renders)
@@ -319,7 +337,9 @@ class Host:
             self.recovering = False
         with self.lock:
             live = [s.id for s in self.scenes.values() if s.status in LIVE]
-            leaving = {s.id for s in self.scenes.values() if s.status in ("closing", "stopping")}
+            now = self.clock()
+            leaving = {s.id for s in self.scenes.values()
+                       if s.status == "closing" or s.status == "stopping" and now < s.stuck_from}
         sizes = {sid: self._ask("size of a scene", lambda: self.launcher.size_gb(sid), 0) for sid in live}
         stop = []
         for sid, at_once in evictions(sizes, leaving, free, self.limits, self.recovering):
@@ -351,13 +371,17 @@ class Host:
         in_parallel(self._stop, dead, STOP_WAIT_S)
 
     def _check_scene(self, scene: Scene) -> None:
+        busy = scene.in_flight
         try:
             self._get(scene, "/health")
             scene.silent = 0
             scene.jobs = busy_jobs(self._get(scene, "/jobs"), self.limits)
         except (OSError, http.client.HTTPException) as e:
             log.debug("%s: %s", scene.id, type(e).__name__)
-            scene.silent += 1
+            if busy or scene.in_flight:
+                scene.silent = 0
+            elif getattr(e, "errno", None) not in LOCAL_SHORTAGE:
+                scene.silent += 1
         except Exception as e:  # noqa: BLE001 - whatever the scene answered: the last count stays
             log.debug("%s: %s", scene.id, type(e).__name__)
         finally:
@@ -396,17 +420,30 @@ class Host:
         return Answer(status, reason=reason)
 
     def _stop(self, scene: Scene) -> None:
-        """Stops the processes, then frees the place."""
+        """Stops the processes. When that fails, tick() goes on trying."""
         for left in reversed(range(STOP_TRIES)):
+            if self._try_stop(scene):
+                return
+            if left:
+                time.sleep(STOP_RETRY_S)
+
+    def _try_stop(self, scene: Scene) -> bool:
+        """The place is free only when the processes are gone."""
+        with scene.stop_lock:
             try:
                 self.launcher.stop(scene.id)
-                break
             except Exception as e:  # noqa: BLE001
-                log.error("%s did not stop: %s: %s", scene.id, type(e).__name__, one_line(e))
-                if left:
-                    time.sleep(STOP_RETRY_S)
-        with self.lock:
-            self.scenes.pop(scene.id, None)
+                failure = f"{type(e).__name__}: {one_line(e)}"
+                if failure != scene.stop_failure:
+                    log.error("%s did not stop, it keeps its place: %s", scene.id, failure)
+                scene.stop_failure, scene.stuck_from = failure, -math.inf
+                return False
+            if scene.stop_failure:
+                log.info("%s stopped at last", scene.id)
+                scene.stop_failure = None
+            with self.lock:
+                self.scenes.pop(scene.id, None)
+            return True
 
     # the rest needs the lock
 
@@ -414,7 +451,7 @@ class Host:
         """The scene is closed for its Instance from now on. The caller stops it, once."""
         if scene.status == "stopping":
             return False
-        scene.status = "stopping"
+        scene.status, scene.stuck_from = "stopping", self.clock() + STOP_WAIT_S
         self.closed[scene.id] = Closed(scene.owner, reason, self.clock())
         log.info("closed %s of %s: %s", scene.id, scene.owner, reason)
         return True
@@ -469,6 +506,48 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 64
     host: Host
 
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.lock = threading.Lock()
+        self.open: set[socket.socket] = set()
+        self.strangers: dict[socket.socket, float] = {}  # no key yet -> when it is dropped, oldest first
+
+    def verify_request(self, request, client_address):
+        with self.lock:
+            if len(self.open) >= MAX_CONNECTIONS:
+                return False
+            # the oldest goes, not the new one: a client with a key shows it at once
+            if len(self.strangers) >= MAX_STRANGERS:
+                self._drop_oldest()
+            self.open.add(request)
+            self.strangers[request] = time.monotonic() + KEY_WAIT_S
+        return True
+
+    def service_actions(self):  # serve_forever calls it every 0.1 s
+        with self.lock:
+            while self.strangers and next(iter(self.strangers.values())) <= time.monotonic():
+                self._drop_oldest()
+
+    def _drop_oldest(self):
+        """Its thread wakes up, finds the connection ended and closes it."""
+        request = next(iter(self.strangers))
+        del self.strangers[request]
+        try:
+            request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # the client was faster
+
+    def showed_key(self, request):
+        with self.lock:
+            self.strangers.pop(request, None)
+
+    def shutdown_request(self, request):  # the end of every connection
+        with self.lock:
+            self.strangers.pop(request, None)
+        super().shutdown_request(request)
+        with self.lock:
+            self.open.discard(request)
+
     def server_bind(self):
         # HTTPServer looks up the name of the address here, which can hang
         socketserver.TCPServer.server_bind(self)
@@ -492,6 +571,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.unread = 0  # bytes of the request body
         self.answered = False
+        self.drain_s = STRANGER_DRAIN_S
         try:
             try:
                 self._route()
@@ -504,8 +584,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.answered:
                     self._json(500, {"error": "the host failed"})
             # closing with unread data would reset the connection before the client reads the answer
-            end = time.monotonic() + DRAIN_S
-            while self.unread and time.monotonic() < end:
+            end = time.monotonic() + self.drain_s
+            while self.unread and (left := end - time.monotonic()) > 0:
+                self.connection.settimeout(left)
                 self._read()
         except OSError:
             pass  # the client hung up
@@ -521,6 +602,8 @@ class Handler(BaseHTTPRequestHandler):
         owner = host.owner_of(self.headers.get("Authorization"))
         if not owner:
             raise Answer(401, error="unknown key")
+        self.server.showed_key(self.connection)
+        self.drain_s = DRAIN_S
         if self.headers.get("Transfer-Encoding"):
             raise Answer(411, error="send the body with a Content-Length")
         if not re.fullmatch(r"[!-~]+", self.path):
@@ -571,7 +654,7 @@ class Handler(BaseHTTPRequestHandler):
     def _read(self) -> bytes:
         """The next piece of the request body."""
         try:
-            data = self.rfile.read(min(self.unread, BUFFER))
+            data = self.rfile.read1(min(self.unread, BUFFER))  # what is there, without waiting for more
         except OSError as e:
             raise ClientGone from e
         if not data:
@@ -623,7 +706,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _pass_request(self, conn: http.client.HTTPConnection, target: str) -> http.client.HTTPResponse:
         named = {name.strip().lower() for name in self.headers.get("Connection", "").split(",")}
-        ours = HOP_BY_HOP | named | {"authorization", "host", "expect"}
+        ours = HOP_BY_HOP | (named - {"content-length"}) | {"authorization", "host", "expect"}
         conn.putrequest(self.command, target, skip_host=True, skip_accept_encoding=True)
         conn.putheader("Host", f"{LOCAL}:{conn.port}")
         conn.putheader("Connection", "close")
@@ -635,7 +718,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise Answer(400, error="bad header") from e
         conn.endheaders()
         while self.unread:
-            conn.send(self._read())
+            data = self._read()
+            try:
+                conn.send(data)
+            except (BrokenPipeError, ConnectionResetError):
+                break  # the scene does not want the rest, its answer may be waiting
         return conn.getresponse()
 
     def _pass_answer(self, res: http.client.HTTPResponse) -> None:
@@ -663,14 +750,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    from scene import MacProbe, SeatbeltLauncher
-
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(asctime)s %(message)s")
     config = json.loads(Path(sys.argv[1]).read_text())
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)  # launchd gives 256
+    if soft < min(MAX_FILES, hard):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(MAX_FILES, hard), hard))
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         # in a thread: the main one may hold the lock of the event at this moment
         signal.signal(sig, lambda *_: threading.Thread(target=stop.set).start())
+    from scene import MacProbe, SeatbeltLauncher
+
     host = Host(config, SeatbeltLauncher(config), MacProbe(config))
     host.start()
     host.run(stop)

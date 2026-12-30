@@ -2,6 +2,7 @@
 
   python3 -m unittest host.tests.test_bxhost -v
 """
+import errno
 import hashlib
 import http.client
 import json
@@ -18,6 +19,7 @@ import tracemalloc
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 from urllib.parse import quote
 
 from host import bxhost
@@ -54,8 +56,7 @@ class HostTest(unittest.TestCase):
         logger.propagate = False
         logger.addHandler(self.log)
         self.addCleanup(logger.removeHandler, self.log)
-        pause, bxhost.STOP_RETRY_S = bxhost.STOP_RETRY_S, 0
-        self.addCleanup(setattr, bxhost, "STOP_RETRY_S", pause)
+        self.constant(STOP_RETRY_S=0)
         self.config = {
             "listen": "127.0.0.1", "port": 0, "app_dir": str(self.tmp), "ports_from": 28800,
             "tokens": {name: hashlib.sha256(key.encode()).hexdigest() for name, key in KEYS.items()},
@@ -68,6 +69,11 @@ class HostTest(unittest.TestCase):
 
     def prepare(self):
         pass
+
+    def constant(self, **values):
+        patch = mock.patch.multiple(bxhost, **values)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def connect(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.host.port, timeout=20)
@@ -283,6 +289,19 @@ class Opening(HostTest):
         self.host.check_isolation()
         self.scene()
 
+    def test_a_hole_is_looked_at_again_soon(self):
+        problems = ["a hole", "a hole", None]
+        waits = []
+
+        class Stop:
+            def wait(_, seconds):
+                waits.append(seconds)
+                if not problems:
+                    return True
+                self.probe.problem = problems.pop(0)
+        self.host.watch_isolation(Stop())
+        self.assertEqual(waits, [3600, 60, 60, 3600])
+
     def test_bad_bodies(self):
         for body in ("", "{", "[]", "[" * 60000, json.dumps(VERSIONS)):
             self.assertEqual(self.ask("POST", "/scenes", body)[0], 400)
@@ -327,13 +346,29 @@ class Lifetime(HostTest):
         self.assertEqual((self.stops(sid), self.health()["scenes"]), (1, 0))
         self.assertEqual(self.ask("GET", f"/scenes/{sid}"), (410, {"reason": "deleted"}))
 
-    def test_a_stop_that_fails_is_repeated_and_frees_the_place(self):
+    def test_a_scene_that_does_not_stop_keeps_its_place(self):
         sid = self.scene()
         self.launcher.stop_error = RuntimeError("busy")
         self.assertEqual(self.ask("DELETE", f"/scenes/{sid}")[0], 200)
-        self.assertEqual((self.stops(sid), self.health()["scenes"]), (3, 0))
+        self.assertEqual((self.stops(sid), self.health()["scenes"]), (3, 1))
+        self.assertEqual(self.ask("GET", f"/scenes/{sid}"), (410, {"reason": "deleted"}))
+        for n in (4, 5):
+            self.host.tick()
+            self.assertEqual((self.stops(sid), self.health()["scenes"]), (n, 1))
+        self.assertEqual(sum("did not stop" in line for line in self.log.lines), 1)
         self.launcher.stop_error = None
-        self.launcher.stop(sid)
+        self.host.tick()
+        self.assertEqual((self.launcher.scenes, self.health()["scenes"]), ({}, 0))
+        self.host.tick()
+        self.assertEqual(self.stops(sid), 6)
+
+    def test_a_failed_start_that_does_not_stop_keeps_its_place(self):
+        self.launcher.start_error = self.launcher.stop_error = RuntimeError("busy")
+        self.assertEqual(self.open()[0], 503)
+        self.assertEqual(self.health()["scenes"], 1)
+        self.launcher.stop_error = None
+        self.host.tick()
+        self.assertEqual(self.health()["scenes"], 0)
 
     def test_blender_stopped(self):
         sid = self.scene()
@@ -357,8 +392,17 @@ class Lifetime(HostTest):
                 self.host.tick()
             self.assertEqual(self.ask("GET", f"/scenes/{sid}")[0], 200)
             self.assertEqual(slow.result(), (200, {"slept": True}))
-        self.host.tick()
-        self.assertEqual(self.ask("GET", f"/scenes/{sid}")[0], 410)
+        for status in (200, 200, 410):  # the count starts when the request is over
+            self.host.tick()
+            self.assertEqual(self.ask("GET", f"/scenes/{sid}")[0], status)
+
+    def test_a_shortage_on_the_host_is_not_silence(self):
+        sid = self.scene()
+        for code in (errno.EMFILE, errno.ENFILE, errno.ENOBUFS):
+            with mock.patch.object(http.client.HTTPConnection, "connect", side_effect=OSError(code, "")):
+                for _ in range(4):
+                    self.host.tick()
+            self.assertEqual(self.ask("GET", f"/scenes/{sid}")[0], 200)
 
 
 class Memory(HostTest):
@@ -417,6 +461,14 @@ class Memory(HostTest):
         self.assertEqual(self.ask("DELETE", f"/scenes/{self.big}")[0], 200)
         self.assertEqual((self.stops(self.big), self.health()["scenes"]), (1, 1))
 
+    def test_a_scene_that_does_not_stop_blocks_no_eviction(self):
+        self.launcher.stop_error = RuntimeError("busy")
+        self.ask("DELETE", f"/scenes/{self.big}")
+        self.probe.free = 9.0
+        self.host.tick()
+        self.assertEqual(self.status(self.small), "closing")
+        self.launcher.stop_error = None
+
     def test_no_time_left(self):
         self.probe.free = 4.0
         self.host.tick()
@@ -469,6 +521,18 @@ class Passing(HostTest):
         self.assertNotIn("Authorization", headers)
         self.assertNotIn("X-Hop", headers)
         self.assertEqual(self.ask("GET", f"/scenes/{sid}/api/nothing"), (404, {"error": "not found"}))
+
+    def test_an_answer_before_the_end_of_the_body(self):
+        sid = self.scene()
+        for size in [1 << 20, 8 << 20] * 5:
+            self.assertEqual(self.ask("PUT", f"/scenes/{sid}/api/refuse", b"x" * size),
+                             (400, {"error": "absolute path required"}))
+
+    def test_the_length_of_a_body_always_passes(self):
+        headers = {"Authorization": "Bearer key-of-team-a", "Connection": "close, Content-Length"}
+        conn = self.connect()
+        conn.request("POST", f"/scenes/{self.scene()}/api/echo", b"body", headers)
+        self.assertEqual(conn.getresponse().read(), b"body")
 
     def test_mcp_events_arrive_at_once(self):
         sid = self.scene()
@@ -552,6 +616,56 @@ class Passing(HostTest):
         self.assertEqual(self.health()["scenes"], 1)
 
 
+class Strangers(HostTest):
+    """Peers that show no key."""
+
+    def closed_after(self, first, drip=b""):
+        """Seconds until the host closes a connection that sends first, then drip again and again."""
+        t0 = time.monotonic()
+        with socket.create_connection(("127.0.0.1", self.host.port), timeout=0.05) as s:
+            s.sendall(first)
+            while time.monotonic() - t0 < 3:
+                try:
+                    if not s.recv(65536):
+                        break
+                except TimeoutError:
+                    pass
+                except ConnectionError:
+                    break
+                try:
+                    s.sendall(drip)
+                except OSError:
+                    break
+        return time.monotonic() - t0
+
+    def test_the_key_has_to_come_soon(self):
+        self.constant(KEY_WAIT_S=0.3)
+        self.assertLess(self.closed_after(b""), 1)
+        self.assertLess(self.closed_after(b"GET /health HTTP/1.1\r\nX: ", b"x"), 1)
+
+    def test_a_refused_body_is_not_read_for_long(self):
+        self.constant(DRAIN_S=0.6, STRANGER_DRAIN_S=0.2)
+        put = b"PUT /scenes/mac-000000000000/api/files HTTP/1.1\r\nContent-Length: 9999999\r\n"
+        for drip in (b"", b"x"):
+            self.assertLess(self.closed_after(put + b"\r\n", drip), 0.5)
+            self.assertLess(self.closed_after(put + b"Authorization: Bearer key-of-team-a\r\n\r\n", drip), 1)
+
+    def test_a_connection_with_a_key_has_time(self):
+        self.constant(KEY_WAIT_S=0.2)
+        self.assertEqual(self.ask("GET", f"/scenes/{self.scene()}/api/slow?s=0.6"), (200, {"slept": True}))
+
+    def test_all_connections_together_are_limited(self):
+        self.constant(MAX_CONNECTIONS=2)
+        sid = self.scene()
+        with ThreadPoolExecutor(2) as pool:
+            slow = [pool.submit(self.ask, "GET", f"/scenes/{sid}/api/slow?s=0.4") for _ in range(2)]
+            while len(self.launcher.scenes[sid].requests) < 2:
+                time.sleep(0.01)
+            self.assertLess(self.closed_after(b""), 0.3)
+            self.assertEqual([s.result()[0] for s in slow], [200, 200])
+        self.assertEqual(self.health()["scenes"], 1)
+
+
 class Starting(HostTest):
     def prepare(self):
         self.launcher.cleanup_error = RuntimeError("a process does not stop")
@@ -587,16 +701,30 @@ class Stopping(HostTest):
             self.assertEqual(opening.result()[0], 503)
         self.assertEqual(self.launcher.scenes, {})
 
-    def test_sigterm(self):
-        """The real process: run as a script, with a scene.py that only takes notes."""
+
+
+class Script(HostTest):
+    """The real process: run as a script, with a scene.py that only takes notes."""
+
+    def run_script(self, limit):
+        """Starts it with a limit of open files; self.host.port leads to it from then on."""
         app = self.tmp / "app"
         app.mkdir()
         for name in ("bxhost.py", "limits.py"):
             (app / name).write_bytes((Path(bxhost.__file__).parent / name).read_bytes())
         (app / "scene.py").write_text(
+            "import __main__, resource, threading\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "__main__.TICK_S = 0.1\n"
+            "print('files', resource.getrlimit(resource.RLIMIT_NOFILE)[0], flush=True)\n"
+            "class Api(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        self.send_response(200); self.end_headers(); self.wfile.write(b'[]')\n"
+            "    def log_message(self, *a): pass\n"
             "class SeatbeltLauncher:\n"
             "    def __init__(self, config): pass\n"
-            "    def start(self, *a): pass\n"
+            "    def start(self, sid, port, *a):\n"
+            "        threading.Thread(target=HTTPServer(('127.0.0.1', port), Api).serve_forever, daemon=True).start()\n"
             "    def stop(self, sid): print('stopped', sid, flush=True)\n"
             "    def size_gb(self, sid): return 1\n"
             "    def cpu_renders(self): return 0\n"
@@ -610,17 +738,39 @@ class Stopping(HostTest):
             port = s.getsockname()[1]
         config = self.tmp / "host.json"
         config.write_text(json.dumps({**self.config, "port": port}))
-        process = subprocess.Popen([sys.executable, str(app / "bxhost.py"), str(config)], cwd="/",
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        process = subprocess.Popen(
+            ["/bin/sh", "-c", f'ulimit {limit} && exec "$@"', "sh", sys.executable, str(app / "bxhost.py"), str(config)],
+            cwd="/", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
         self.addCleanup(process.kill)
+        files = int(process.stdout.readline().split()[1])
         self.assertIn("listening", process.stdout.readline())
-        self.host.port, own = port, self.host.port
+        self.addCleanup(setattr, self.host, "port", self.host.port)
+        self.host.port = port
+        return process, files
+
+    def test_sigterm(self):
+        process, files = self.run_script("-Sn 256")
+        self.assertGreaterEqual(files, 4096)
         sid = self.scene()
-        self.host.port = own
         process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(10), 0)
         self.assertIn(f"stopped {sid}", process.stdout.read())
+
+    def test_a_flood_without_a_key_closes_no_scene(self):
+        self.run_script("-n 256")  # the hard limit too: it cannot be raised
+        sid = self.scene()
+        flood = []
+        self.addCleanup(lambda: [s.close() for s in flood])
+        for _ in range(400):
+            flood.append(socket.create_connection(("127.0.0.1", self.host.port), timeout=5))
+        end = time.monotonic() + 1.5  # many checks
+        while time.monotonic() < end:
+            t0 = time.monotonic()
+            self.assertEqual(self.ask("GET", f"/scenes/{sid}")[0], 200)
+            self.assertLess(time.monotonic() - t0, 1)
+            time.sleep(0.1)
 
 
 if __name__ == "__main__":
