@@ -96,6 +96,13 @@ class BxGpu(unittest.TestCase):
             "import bx_gpu; bx_gpu.metal = lambda: False\n"
             "build(); prefs().compute_device_type = 'NONE'; render(); render()"), (["CPU", "CPU"], 2, 2))
 
+    def test_a_render_that_cannot_be_counted_goes_on(self):
+        out = self.blender("import bx_gpu; bx_gpu.metal = lambda: False\nbuild(); render(); print('AFTER')", "/no/such/folder")
+        self.assertIn("RENDER ", out)
+        self.assertIn("AFTER", out)
+        self.assertIn("it was not counted", out)
+        self.assertNotIn("Traceback", out)
+
 
 if __name__ == "__main__":
     unittest.main()

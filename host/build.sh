@@ -3,8 +3,10 @@
 #
 #   Blender.app        the official build, signed again so that it accepts bxwork.dylib
 #   lib/               MCP for Blender and its dependencies, for Blender's own Python
+#   lib-versions.txt   what is in lib/
 #   template/ sandbox/ the scene's files, the same ones the cloud sandbox runs
-#   bxwork.dylib       /work of a scene (DYLD_INSERT_LIBRARIES, BX_WORK)
+#   host/              the service that opens the scenes: host/bxhost.py
+#   bxwork.dylib       /work and /tmp of a scene (DYLD_INSERT_LIBRARIES, BX_WORK, BX_TMP)
 #   startup/bx_gpu.py  Metal for every render (BLENDER_SYSTEM_SCRIPTS=<this folder>)
 #   versions.json      what the plugin and the host compare
 #
@@ -51,7 +53,7 @@ matches "$cache/$dmg" || die "no mirror gave $dmg with the published SHA-256"
 # --- Blender
 
 rm -rf "$new"
-mkdir -p "$new/startup"
+mkdir -p "$new/startup" "$new/host"
 mnt=$(mktemp -d)
 trap 'hdiutil detach -quiet "$mnt" 2>/dev/null || true; rmdir "$mnt" 2>/dev/null || true' EXIT
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mnt" "$cache/$dmg"
@@ -65,12 +67,15 @@ export PYTHONDONTWRITEBYTECODE=1  # Blender.app stays as it was shipped
 "$python" -m pip install --isolated --disable-pip-version-check --quiet --only-binary=:all: \
     --target "$new/lib" "mcp-for-blender==$mcp"
 rm -rf "$new/lib/bin"  # commands with this Mac's paths inside
+"$python" -m pip list --isolated --disable-pip-version-check --path "$new/lib" --format freeze > "$new/lib-versions.txt"
+grep -qx "mcp-for-blender==$mcp" "$new/lib-versions.txt" || die "lib/ has other versions than expected"
 [ -f "$new/lib/blender_mcp/bundled/addon.py" ] || die "no addon.py in mcp-for-blender $mcp"
 
 # --- our files
 
 for d in template sandbox; do rsync -a --exclude __pycache__ "$root/$d" "$new/"; done
 cp "$root/host/bx_gpu.py" "$new/startup/"
+cp "$root"/host/{bxhost,limits,scene}.py "$new/host/"
 clang -dynamiclib -arch arm64 -mmacosx-version-min=13.0 -O2 -Wall -Wextra -Werror -lobjc \
     -install_name bxwork.dylib -o "$new/bxwork.dylib" "$root/host/bxwork.c"
 printf '{"protocol":1,"blender":"%s","mcp":"%s"}\n' "$blender" "$mcp" > "$new/versions.json"

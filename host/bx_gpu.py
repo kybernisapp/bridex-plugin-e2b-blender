@@ -6,7 +6,8 @@ scene's own device. Metal comes on when Blender starts and again after everythin
 that resets the preferences, such as read_factory_settings. When a render starts,
 the scene's device is switched, and Metal is turned on again if a script turned it
 off: Blender 5.3.1 still takes that into account for the same render, 5.2 did not.
-Only a render that cannot have Metal is left on the CPU, with a warning.
+Only a render that cannot have Metal is left on the CPU, with a warning. Bakes are not
+switched: they stay on the device the script asks for.
 
 Blender loads this file from a "startup" folder. With --factory-startup it skips
 the user's folder, so point BLENDER_SYSTEM_SCRIPTS at the folder that holds
@@ -62,8 +63,11 @@ def _render_starts(scene, *_):
     print("BX: this render runs on the CPU", flush=True)
     state = os.environ.get("BX_STATE")
     if state:
-        with open(os.path.join(state, "cpu_renders"), "a") as f:
-            f.write(f"{int(time.time())} {os.getpid()}\n")
+        try:
+            with open(os.path.join(state, "cpu_renders"), "a") as f:
+                f.write(f"{int(time.time())} {os.getpid()}\n")
+        except OSError as e:  # a full disk must not stop the render
+            print(f"BX: it was not counted: {e}", flush=True)
 
 
 def _handlers():

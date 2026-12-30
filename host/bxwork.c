@@ -1,15 +1,16 @@
-// Every process of one scene sees its own folder, $BX_WORK, as /work.
+// Every process of one scene sees its own folder, $BX_WORK, as /work, and $BX_TMP
+// as /tmp. Without BX_TMP, /tmp stays what it is.
 //
-// Agents' scripts use the fixed folder /work. In a cloud sandbox it is a real
-// folder; on a Mac many scenes share one system, so this library is loaded into
+// Agents' scripts use these fixed folders. In a cloud sandbox they are real
+// folders; on a Mac many scenes share one system, so this library is loaded into
 // Blender and its Python with DYLD_INSERT_LIBRARIES and rewrites the paths on
 // their way to the system and back. It is not a guard: what a scene may touch is
 // decided by the sandbox profile around it.
 //
 // macOS drops DYLD_INSERT_LIBRARIES for a binary with a hardened runtime (build.sh
 // signs Blender and its Python again without it) and for the system's own programs,
-// so /bin/sh and the like do not see /work. The folder must exist when a process
-// starts: its real path is looked up once.
+// so /bin/sh and the like do not see the scene's /work and /tmp. The folders must exist
+// when a process starts: their real paths are looked up once.
 #include <copyfile.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -31,35 +32,64 @@
 #include <unistd.h>
 #include <utime.h>
 
-#define SCENE "/work"
-#define SCENE_LEN (sizeof(SCENE) - 1)
+struct place {
+    const char *name, *setting;  // what scripts write; the variable with the real folder
+    size_t name_len;
+    char real[PATH_MAX];  // links resolved
+    size_t len;           // 0 = change nothing
+};
+static struct place work = {.name = "/work", .setting = "BX_WORK", .name_len = 5};
+static struct place temp = {.name = "/tmp", .setting = "BX_TMP", .name_len = 4};
 
-static char real[PATH_MAX];  // $BX_WORK with links resolved, "" = change nothing
-static size_t real_len;
+static const char *skip_slashes(const char *p) {
+    while (p[0] == '/' && p[1] == '/') p++;
+    return p;
+}
 
-static int in_scene(const char *p) {
-    return real_len && p && !strncmp(p, SCENE, SCENE_LEN) && (p[SCENE_LEN] == '/' || !p[SCENE_LEN]);
+static int starts_with(const char *p, const char *folder, size_t len) {
+    return !strncmp(p, folder, len) && (p[len] == '/' || !p[len]);
+}
+
+// The place a path leads to, or NULL. *rest is what follows its name, "" or "/x".
+static const struct place *place_of(const char *p, const char **rest) {
+    if (!p || *p != '/') return NULL;
+    p = skip_slashes(p);
+    if (temp.len && starts_with(p, "/private", 8)) {  // /tmp is a link to /private/tmp
+        const char *q = skip_slashes(p + 8);
+        if (starts_with(q, temp.name, temp.name_len)) p = q;
+    }
+    const struct place *all[] = {&work, &temp};
+    for (int i = 0; i < 2; i++)
+        if (all[i]->len && starts_with(p, all[i]->name, all[i]->name_len)) {
+            *rest = p + all[i]->name_len;
+            return all[i];
+        }
+    return NULL;
 }
 
 // /work/x -> $BX_WORK/x, written to buf. A result that does not fit is left as it
 // was: cut short, it would name another file.
 static const char *to_real(const char *p, char buf[PATH_MAX]) {
-    if (!in_scene(p)) return p;
-    size_t rest = strlen(p + SCENE_LEN) + 1;
-    if (real_len + rest > PATH_MAX) return p;
-    memcpy(buf, real, real_len);
-    memcpy(buf + real_len, p + SCENE_LEN, rest);
+    const char *rest;
+    const struct place *at = place_of(p, &rest);
+    if (!at || at->len + strlen(rest) + 1 > PATH_MAX) return p;
+    memcpy(buf, at->real, at->len);
+    strcpy(buf + at->len, rest);
     return buf;
 }
 
 // $BX_WORK/x -> /work/x, in place. The bytes set free are cleared: Python's fcntl
 // returns the whole buffer, and the real path would show behind the new one.
 static char *to_scene(char *p) {
-    if (real_len && p && !strncmp(p, real, real_len) && (p[real_len] == '/' || !p[real_len])) {
-        size_t rest = strlen(p + real_len);
-        memcpy(p, SCENE, SCENE_LEN);
-        memmove(p + SCENE_LEN, p + real_len, rest);
-        memset(p + SCENE_LEN + rest, 0, real_len - SCENE_LEN);
+    const struct place *all[] = {&work, &temp};
+    for (int i = 0; p && i < 2; i++) {
+        const struct place *at = all[i];
+        if (!at->len || !starts_with(p, at->real, at->len)) continue;
+        size_t rest = strlen(p + at->len);
+        memcpy(p, at->name, at->name_len);
+        memmove(p + at->name_len, p + at->len, rest);
+        memset(p + at->name_len + rest, 0, at->len - at->name_len);
+        break;
     }
     return p;
 }
@@ -121,22 +151,26 @@ ONE_PATH(int, scandir, (const char *p, struct dirent ***names, int (*pick)(const
 ONE_PATH(int, truncate, (const char *p, off_t size), truncate(P(p), size))
 
 // the template is filled in place, so the new name goes back to the caller's string
+static void give_name(char *t, const char *made) {
+    const char *rest;
+    const struct place *at = place_of(t, &rest);
+    strcpy((char *)rest, made + at->len);
+}
+
 static int bx_mkstemp(char *t) {
     char b1[PATH_MAX];
-    const char *r = P(t);
-    if (r == t) return mkstemp(t);
+    if (P(t) == t) return mkstemp(t);
     int fd = mkstemp(b1);
-    strcpy(t + SCENE_LEN, b1 + real_len);
+    give_name(t, b1);
     return fd;
 }
 REPLACE(bx_mkstemp, mkstemp)
 
 static char *bx_mkdtemp(char *t) {
     char b1[PATH_MAX];
-    const char *r = P(t);
-    if (r == t) return mkdtemp(t);
+    if (P(t) == t) return mkdtemp(t);
     char *made = mkdtemp(b1);
-    strcpy(t + SCENE_LEN, b1 + real_len);
+    give_name(t, b1);
     return made ? t : NULL;
 }
 REPLACE(bx_mkdtemp, mkdtemp)
@@ -149,6 +183,7 @@ ONE_PATH(int, fstatat, (int dir, const char *p, struct stat *s, int flags), fsta
 ONE_PATH(int, statfs, (const char *p, struct statfs *s), statfs(P(p), s))
 ONE_PATH(int, access, (const char *p, int mode), access(P(p), mode))
 ONE_PATH(int, faccessat, (int dir, const char *p, int mode, int flags), faccessat(dir, P(p), mode, flags))
+ONE_PATH(long, pathconf, (const char *p, int what), pathconf(P(p), what))
 ONE_PATH(int, getattrlist, (const char *p, void *list, void *buf, size_t size, unsigned options), getattrlist(P(p), list, buf, size, options))
 ONE_PATH(ssize_t, getxattr, (const char *p, const char *name, void *value, size_t size, uint32_t pos, int options), getxattr(P(p), name, value, size, pos, options))
 ONE_PATH(ssize_t, listxattr, (const char *p, char *names, size_t size, int options), listxattr(P(p), names, size, options))
@@ -158,6 +193,8 @@ ONE_PATH(ssize_t, listxattr, (const char *p, char *names, size_t size, int optio
 ONE_PATH(int, chdir, (const char *p), chdir(P(p)))
 ONE_PATH(int, mkdir, (const char *p, mode_t mode), mkdir(P(p), mode))
 ONE_PATH(int, mkdirat, (int dir, const char *p, mode_t mode), mkdirat(dir, P(p), mode))
+ONE_PATH(int, mkfifo, (const char *p, mode_t mode), mkfifo(P(p), mode))
+ONE_PATH(int, mknod, (const char *p, mode_t mode, dev_t dev), mknod(P(p), mode, dev))
 ONE_PATH(int, rmdir, (const char *p), rmdir(P(p)))
 ONE_PATH(int, unlink, (const char *p), unlink(P(p)))
 ONE_PATH(int, unlinkat, (int dir, const char *p, int flags), unlinkat(dir, P(p), flags))
@@ -203,7 +240,8 @@ static __attribute__((noinline)) void *dlopen_in_scene(const char *p, int mode) 
 // dlopen finds @rpath and @loader_path by its caller's address, so for any other
 // path it must look as if the caller itself called it: a tail call, not a wrapper
 static void *bx_dlopen(const char *p, int mode) {
-    if (in_scene(p)) return dlopen_in_scene(p, mode);
+    const char *rest;
+    if (place_of(p, &rest)) return dlopen_in_scene(p, mode);
     __attribute__((musttail)) return dlopen(p, mode);
 }
 REPLACE(bx_dlopen, dlopen)
@@ -215,8 +253,19 @@ static char *bx_getcwd(char *buf, size_t size) {
 }
 REPLACE(bx_getcwd, getcwd)
 
-ONE_PATH(char *, realpath_plain, (const char *p, char *out), to_scene(realpath_plain(P(p), out)))
-ONE_PATH(char *, realpath_extsn, (const char *p, char *out), to_scene(realpath_extsn(P(p), out)))
+// on failure the caller's buffer holds the path that failed, or what was in it before
+#define REALPATH(which)                                    \
+    static char *bx_##which(const char *p, char *out) {    \
+        char b1[PATH_MAX];                                 \
+        const char *r = P(p);                              \
+        if (r != p && out) *out = 0;                       \
+        char *found = which(r, out);                       \
+        if (!found && out) to_scene(out);                  \
+        return to_scene(found);                            \
+    }                                                      \
+    REPLACE(bx_##which, which)
+REALPATH(realpath_plain)
+REALPATH(realpath_extsn)
 
 // readlink does not end its answer with a zero and cuts it to the caller's size
 static ssize_t give_link(char *link, ssize_t n, char *out, size_t size) {
@@ -260,10 +309,17 @@ static id no_volumes(id self, SEL cmd, id keys, unsigned long options) {
     return ((id(*)(Class, SEL))objc_msgSend)(objc_getClass("NSArray"), sel_registerName("array"));
 }
 
+static void find_place(struct place *at) {
+    const char *folder = getenv(at->setting);
+    if (!folder) return;
+    // to_scene works in place, so the real path must not be shorter than the name
+    if (realpath(folder, at->real) && strlen(at->real) >= at->name_len) at->len = strlen(at->real);
+    else dprintf(2, "bxwork: %s is not redirected, %s=%s is not usable\n", at->name, at->setting, folder);
+}
+
 __attribute__((constructor)) static void start(void) {
-    const char *work = getenv("BX_WORK");
-    // to_scene works in place, so the real path must not be shorter than /work
-    if (work && realpath(work, real) && strlen(real) >= SCENE_LEN) real_len = strlen(real);
+    find_place(&work);
+    find_place(&temp);
 
     // there only in a program that uses Foundation: Blender does, Python does not
     Class files = objc_getClass("NSFileManager");
