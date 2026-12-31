@@ -17,8 +17,10 @@ import { BLENDER, blenderTemplate, MCP_FOR_BLENDER, templateName } from "./templ
  *
  * With mac_hosts set a scene opens on an own Mac first (host/ in this repo: the
  * same API and MCP server, rendering on the GPU) and in the cloud when no Mac
- * takes it. It stays where it opened. The two places are in backends.mjs; only
- * the opening, the longest life and the spend know which one it is.
+ * takes it. It stays where it opened. The two places are in backends.mjs. A Mac
+ * can vanish or want its place back, which E2B does not do: its scenes are saved
+ * every 10 min, given up after a minute of silence, and saved and closed when
+ * their host asks for it.
  *
  * The template is built by the plugin in the E2B account of the instance's
  * own key (a template belongs to one E2B team): on activation it checks for
@@ -48,6 +50,26 @@ const TEXT_CAP = 6000;
 const SKIP_DIRS = new Set(["node_modules", "__pycache__", "venv"]);
 // automatic stops save the scene this long before the sandbox's own timer runs out
 const SAVE_AHEAD_MS = 120_000;
+// a scene on a Mac, which can vanish without a word: how often it is saved meanwhile, and up to what size
+const AUTOSAVE_MS = 600_000;
+const AUTOSAVE_MAX_B = 200 * 1024 ** 2;
+// a Mac silent for this long has lost its scene; less is a short break of the network
+const LOST_MS = 60_000;
+const LOST = "the Mac running this scene does not answer";
+// how long a Mac may be silent during a request, beyond the time the request itself waits
+const SILENCE_MS = 15_000;
+// a file is read into memory there before its first byte comes
+const FILE_SILENCE_MS = 30_000;
+// a picture or an MCP tool: the host itself answers "504" after 180 s
+const RENDER_SILENCE_MS = 195_000;
+// an upload shows no progress here: the slowest line it is given time for, in bytes per ms (80 MB: 3 min)
+const SLOWEST_UPLOAD = 500;
+// true for the scene Blender starts with. A save of it would replace the good one of the task's last scene
+const STARTUP_PY = `_c = bpy.data.objects.get('Cube')
+startup = (sorted(bpy.data.objects.keys()) == ['Camera', 'Cube', 'Light'] and len(bpy.data.meshes) == 1
+    and len(bpy.data.materials) <= 2 and len(bpy.data.images) <= 2 and not bpy.data.node_groups and not bpy.data.actions
+    and _c.type == 'MESH' and not _c.modifiers and _c.matrix_basis.is_identity
+    and [abs(x) for v in _c.data.vertices for x in v.co] == [1.0] * 24)`;
 
 export default async function activate(ctx) {
   const { z, log } = ctx;
@@ -100,6 +122,8 @@ export default async function activate(ctx) {
   } catch {
     /* first boot */
   }
+  // the silence of a Mac is counted while the plugin runs: after an hour's stop it is asked first
+  for (const box of Object.values(boxes)) delete box.unreachableSince;
   const persist = () => fs.writeFileSync(stateFile, JSON.stringify(boxes, null, 2));
   /** jobs we poll: trackId → {box key, jobId, ...} */
   const pending = new Map();
@@ -276,14 +300,44 @@ export default async function activate(ctx) {
 
   const keyOf = (call) => `${call.workspace}:${call.taskId ?? call.sessionKey ?? call.agent}`;
 
+  /**
+   * Every request to an open scene goes through here: what it says about a Mac is kept with the box. A
+   * scene the host has closed, or whose Mac was silent for LOST_MS, is forgotten at once, whoever asked.
+   * E2B's answers are passed on as they are.
+   */
+  async function reach(box, request) {
+    try {
+      const answer = await request();
+      if (box.unreachableSince) {
+        delete box.unreachableSince;
+        persist();
+      }
+      return answer;
+    } catch (e) {
+      if (onMac(box) && e instanceof Gone) forget(keyOf(box), box, box.closing ?? (e.reason ? closedBy(e.reason) : "gone"));
+      if (e instanceof Unreachable) {
+        box.unreachableSince ??= Date.now();
+        if (Date.now() - box.unreachableSince >= LOST_MS) forget(keyOf(box), box, LOST);
+        else persist();
+      }
+      throw e;
+    }
+  }
+  const closedBy = (reason) => `closed by its host${reason ? `: ${reason}` : ""}`;
+
   async function sbx(box, method, p, body, raw) {
-    const { url, headers } = placeOf(box).endpoint(box, "api");
-    const res = await fetch(`${url}${p}`, {
+    const silenceMs =
+      raw === "download" ? FILE_SILENCE_MS
+      : raw ? SILENCE_MS + body.length / SLOWEST_UPLOAD
+      : p === "/screenshot" ? RENDER_SILENCE_MS
+      : SILENCE_MS + (body?.sync_s ?? 0) * 1000;
+    const init = {
       method,
-      headers: { ...headers, ...(raw ? {} : { "content-type": "application/json" }) },
+      headers: raw ? {} : { "content-type": "application/json" },
       ...(body !== undefined ? { body: raw ? body : JSON.stringify(body) } : {}),
       ...(raw ? { duplex: "half" } : {}),
-    });
+    };
+    const res = await reach(box, () => placeOf(box).send(box, "api", p, init, silenceMs));
     if (raw === "download") {
       if (!res.ok) throw new Error(`sandbox ${p}: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
       return Buffer.from(await res.arrayBuffer());
@@ -331,33 +385,81 @@ export default async function activate(ctx) {
     recordSpend(box, reason);
     delete boxes[key];
     persist();
-    if (reason !== "blender_stop") ended.set(key, { reason, at: Date.now(), saved });
+    // the poller ends its jobs: with this reason on a Mac, where there are more of them than on E2B
+    if (onMac(box)) for (const p of pending.values()) if (p.boxId === box.id) p.lost = reason;
+    if (reason !== "blender_stop") ended.set(key, { reason, at: Date.now(), saved: saved ?? box.savedRel ?? null, boxId: box.id });
   }
 
   /** Restart the sandbox's own stop timer: E2B or the Mac stops it idle_s from now. */
   async function touch(box) {
-    await placeOf(box).touch(box, idleS);
+    const state = await reach(box, () => placeOf(box).touch(box, idleS));
     box.lastUse = Date.now();
     box.expiresAt = Date.now() + idleS * 1000;
     persist();
+    heed(box, state);
+  }
+
+  // -- a host that wants the place of a scene back --------------------------
+
+  /** calls that work with a scene now: call → {box, live}; live: they change the live scene, a preview for a moment */
+  const using = new Map();
+  const inUse = (box, live = false) => [...using.values()].some((u) => u.box === box && (u.live || !live));
+
+  const isOpen = (box) => boxes[keyOf(box)] === box;
+
+  /** The host said in its answer that it is about to close the scene (it waits 2 min for the save). */
+  function heed(box, { closing, reason }) {
+    if (!closing || !isOpen(box)) return;
+    if (!box.closing) {
+      box.closing = closedBy(reason);
+      persist();
+      log.info(`sandbox ${box.id} is being ${box.closing}`);
+    }
+    void giveBack(box).catch((e) => log.warn(`close ${box.id}: ${e.message}`));
+  }
+
+  /**
+   * One attempt to save the scene and close it; the watcher makes the next one, until the host closes it
+   * itself. The watcher and several calls may be here at the same time: autosave() saves once for all of
+   * them, and the first one to go on forgets the scene, so there is one DELETE.
+   */
+  async function giveBack(box) {
+    // the last touch of that call comes back here
+    if (!isOpen(box) || inUse(box, true)) return;
+    await autosave(box, { final: true });
+    // live code still runs, or a file is on its way: a DELETE now would lose what the host leaves time for
+    if (!isSaved(box) || inUse(box) || !isOpen(box)) return;
+    forget(keyOf(box), box, box.closing);
+    // not waited for: a call may stand here, and its host closes the scene anyway when this does not get through
+    void placeOf(box).stop(box).catch(() => {});
   }
 
   /** openings under way: key → the promise of its box. Two first calls at once opened two sandboxes, and one was lost */
   const opening = new Map();
 
-  async function boxFor(call) {
+  /** The scene of a call, opened when there is none. `live`: the call works in the live scene. */
+  async function boxFor(call, live = false) {
+    const box = await findOrOpen(call);
+    using.set(call, { box, live });
+    return box;
+  }
+
+  async function findOrOpen(call) {
     const key = keyOf(call);
     const have = boxes[key];
     if (have) {
       try {
         await touch(have);
-        return have;
+        // work that starts now would be lost with the scene: it is saved and closed first
+        if (have.closing) await giveBack(have);
+        if (boxes[key] === have && have.closing) throw new Error(`this scene is being ${have.closing} — it is saved as soon as the work in it ends, try again in a minute`);
       } catch (e) {
-        if (!(e instanceof Gone)) throw e;
-        forget(key, have, "gone");
-        // another call of the task was faster
-        if (boxes[key]) return boxes[key];
+        if (e instanceof Gone) forget(key, have, "gone");
+        // the scene may still be there; when its Mac was silent for too long it is forgotten by now
+        if (boxes[key] === have) throw e;
       }
+      // this one, or another call of the task was faster
+      if (boxes[key]) return boxes[key];
     }
     if (!opening.has(key)) opening.set(key, openBox(key, call).finally(() => opening.delete(key)));
     return opening.get(key);
@@ -366,11 +468,9 @@ export default async function activate(ctx) {
   async function openBox(key, call) {
     const t0 = Date.now();
     const meta = { bridex_workspace: call.workspace, bridex_agent: call.agent, bridex_task: String(call.taskId ?? "") };
-    let place = await mac.start(meta, idleS);
-    if (!place) {
-      if (mac.lastReasons.length) log.info(`no Mac took the scene of @${call.agent}: ${mac.lastReasons.map((r) => `${r.id}: ${r.reason}`).join("; ")}`);
-      place = await startInCloud(meta);
-    }
+    const { scene, reasons } = await mac.start(meta, idleS);
+    if (reasons.length) log.info(`${scene?.host ?? "no Mac"} took the scene of @${call.agent}: ${reasons.map((r) => `${r.id}: ${r.reason}`).join("; ")}`);
+    const place = scene ?? (await startInCloud(meta));
     const box = {
       ...place,
       workspace: call.workspace,
@@ -387,6 +487,8 @@ export default async function activate(ctx) {
     const prev = ended.get(key);
     if (prev) {
       ended.delete(key);
+      // still the last save of the task, until this scene has its own
+      if (onMac(box) && prev.saved) box.savedRel = prev.saved;
       const mins = Math.round((Date.now() - prev.at) / 60_000);
       notices.set(
         key,
@@ -469,7 +571,10 @@ export default async function activate(ctx) {
     // keep the sandbox layout under /work (out/front/view0.png and out/back/view0.png
     // must not overwrite each other); files elsewhere keep their name
     const under = src.startsWith("/work/") ? src.slice("/work/".length) : path.posix.basename(src);
-    const rel = relName ?? path.posix.join(folder, under);
+    return store(call, buf, relName ?? path.posix.join(folder, under), description || `Blender (E2B sandbox, template ${template}): ${src}`);
+  }
+
+  function store(call, buf, rel, description) {
     const abs = path.join(artifactsRoot(call.workspace), rel);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, buf);
@@ -477,7 +582,7 @@ export default async function activate(ctx) {
       ctx.artifacts.annotate(call.workspace, rel, {
         agent: call.agent,
         taskId: call.taskId ?? null,
-        description: description || `Blender (E2B sandbox, template ${template}): ${src}`,
+        description,
         action: "generated",
       });
       ctx.artifacts.mirror(call.workspace, [rel]);
@@ -513,7 +618,8 @@ export default async function activate(ctx) {
   }
 
   function settle(trackId, p, j, extra = "", { wake = true, gone = false } = {}) {
-    pending.delete(trackId);
+    // polls overlap, and blender_stop or blender_job may be faster than one of them: the first answer counts
+    if (!pending.delete(trackId)) return;
     const ok = j && j.status === "done";
     // the agent is woken to collect the result: the idle clock starts NOW, not
     // at its last call before the render — a 12-minute render was followed by
@@ -545,94 +651,172 @@ export default async function activate(ctx) {
   }
 
   async function pollOnce() {
-    for (const [trackId, p] of [...pending]) {
-      const box = Object.values(boxes).find((b) => b.id === p.boxId);
-      if (!box) {
-        settle(trackId, p, null, "the sandbox stopped before the job finished (idle/max-life timeout or blender_stop) — nothing to collect", { gone: true });
-        continue;
-      }
-      try {
-        const j = await sbx(box, "GET", `/jobs/${p.jobId}`);
-        if (j.status && j.status !== "running") settle(trackId, p, j);
-      } catch (e) {
-        log.warn(`poll ${p.jobId}: ${e.message}`);
-      }
-    }
+    // all at once and one question per job: a silent Mac must not hold up the jobs of other scenes
+    await Promise.all(
+      [...pending].map(async ([trackId, p]) => {
+        if (p.asked) return;
+        const box = Object.values(boxes).find((b) => b.id === p.boxId);
+        if (!box) {
+          settle(trackId, p, null, `the sandbox stopped before the job finished (${p.lost ?? "idle/max-life timeout or blender_stop"}) — nothing to collect`, { gone: true });
+          return;
+        }
+        p.asked = true;
+        try {
+          const j = await sbx(box, "GET", `/jobs/${p.jobId}`);
+          if (j.status && j.status !== "running") settle(trackId, p, j);
+        } catch (e) {
+          log.warn(`poll ${p.jobId}: ${said(e)}`);
+        } finally {
+          p.asked = false;
+        }
+      }),
+    );
   }
+
+  /** Live work: an autosave has something to keep. On a Mac also when, for the saves on schedule. */
+  function changed(box) {
+    box.built = true;
+    if (onMac(box)) box.changedAt = Date.now();
+  }
+  const isSaved = (box) => !box.built || box.savedAt >= box.changedAt;
+
+  /** saves under way: box id → promise */
+  const saving = new Map();
 
   /**
-   * Save the live scene into the task's artifacts before a timer stops the
-   * sandbox: the next one starts empty, and an agent away longer than idle_s
-   * (or working past max_life_s) lost the whole scene and rebuilt it from
-   * scratch. Only a scene some code built is saved, under one name per task
-   * (the next autosave replaces it); a busy scene is left alone.
+   * Save the live scene into the task's artifacts: the next one starts empty,
+   * and an agent away longer than idle_s (or working past max_life_s) lost the
+   * whole scene and rebuilt it from scratch. Only a scene some code built is
+   * saved, under one name per task (the next autosave replaces it); a busy scene
+   * is left alone. `final`: before a timer or the host stops the sandbox, whatever
+   * the size. Without it: the save on schedule of a scene on a Mac.
    */
-  async function autosave(box) {
+  async function autosave(box, { final = false } = {}) {
+    while (saving.has(box.id)) await saving.get(box.id).catch(() => {});
     if (!box.built) return null;
+    if (onMac(box) && isSaved(box)) return box.savedRel ?? null;
+    const run = save(box, final).finally(() => saving.delete(box.id));
+    saving.set(box.id, run);
+    return run;
+  }
+
+  async function save(box, final) {
+    const own = onMac(box);
     try {
       // room for the save and the download, whatever the timer had left
-      await placeOf(box).touch(box, 180);
+      if (final) await reach(box, () => placeOf(box).touch(box, 180));
       const fp = "/work/.bridex/autosave.blend";
-      const r = await sbx(box, "POST", "/exec", {
-        code: `import bpy, os\nif len(bpy.data.objects):\n    os.makedirs('/work/.bridex', exist_ok=True)\n    bpy.ops.wm.save_as_mainfile(filepath=${JSON.stringify(fp)}, copy=True)\n    print('saved')\nelse:\n    print('empty')`,
-        sync_s: 60,
-        label: "autosave before the sandbox stops",
-      });
-      if (r.status !== "done" || !String(r.result ?? "").includes("saved")) return null;
-      const who = { workspace: box.workspace, agent: box.agent, taskId: box.taskId ?? null };
-      const saved = await pull(box, who, fp, undefined, "Blender scene saved automatically before its sandbox stopped", `blender/${box.taskId ?? "chat"}/autosave.blend`);
-      log.info(`sandbox ${box.id}: scene saved to ${saved.rel} before stopping`);
+      // a save that still waits in Blender behind live code is asked about, not sent once more
+      const sent = box.saveJob?.at >= box.changedAt ? box.saveJob : null;
+      // the time before the save: what changes from now on is not in it
+      const at = sent?.at ?? Date.now();
+      if (!final) box.triedAt = at;
+      const code = [
+        "import bpy, os",
+        ...(own ? [STARTUP_PY] : []),
+        `if len(bpy.data.objects)${own ? " and not startup" : ""}:`,
+        "    os.makedirs('/work/.bridex', exist_ok=True)",
+        `    bpy.ops.wm.save_as_mainfile(filepath=${JSON.stringify(fp)}, copy=True)`,
+        final ? "    print('saved')" : `    print('saved' if os.path.getsize(${JSON.stringify(fp)}) <= ${AUTOSAVE_MAX_B} else 'too big')`,
+        "else:",
+        "    print('empty')",
+      ].join("\n");
+      const r = sent ? await sbx(box, "GET", `/jobs/${sent.id}`) : await sbx(box, "POST", "/exec", { code, sync_s: 60, label: final ? "autosave before the sandbox stops" : "autosave" });
+      if (own) box.saveJob = r.status === "running" ? { id: r.id, at } : undefined;
+      const result = String(r.result ?? "");
+      if (own && r.status === "failed") throw new Error(String(r.error ?? "the save failed").split("\n")[0]);
+      if (own && result.includes("empty")) box.savedAt = at;
+      if (own && result.includes("too big") && !final) log.info(`sandbox ${box.id}: the scene is over ${AUTOSAVE_MAX_B / 1024 ** 2} MB, it is saved only before it closes`);
+      if (r.status !== "done" || !(result.includes("saved") || (final && result.includes("too big")))) return null;
+
+      const buf = await sbx(box, "GET", `/files?path=${encodeURIComponent(fp)}`, undefined, "download");
+      const last = ended.get(keyOf(box));
+      const waiting = last?.boxId === box.id ? last : null;
+      // stopped by the agent meanwhile, or the task has its next scene: an old save must not replace that one's
+      if (own && !isOpen(box) && !waiting) return null;
+      const saved = store(box, buf, `blender/${box.taskId ?? "chat"}/autosave.blend`, `Blender scene saved automatically ${final ? "before its sandbox stopped" : "while its sandbox runs"}`);
+      if (own) {
+        box.savedAt = at;
+        box.savedRel = saved.rel;
+        if (waiting) waiting.saved = saved.rel;
+      }
+      log.info(`sandbox ${box.id}: scene saved to ${saved.rel}${final ? " before stopping" : ""}`);
       return saved.rel;
     } catch (e) {
+      // a job the scene does not know any more is not asked about again
+      if (!(e instanceof Unreachable)) box.saveJob = undefined;
       log.warn(`autosave ${box.id}: ${said(e)}`);
       return null;
+    } finally {
+      if (own) persist();
     }
   }
 
+  /** scenes being looked at: box ids. Side by side: a silent Mac must not eat the time a cloud scene has for its save */
+  const watching = new Set();
   async function watchOnce() {
-    for (const [key, box] of Object.entries(boxes)) {
-      const busy = [...pending.values()].some((p) => p.boxId === box.id);
-      const age = (Date.now() - box.createdAt) / 1000;
-      const lifeS = maxLifeOf(box);
-      const expires = box.expiresAt ?? box.lastUse + idleS * 1000;
-      try {
-        if (age * 1000 > lifeS * 1000 - SAVE_AHEAD_MS) {
-          // the longest life is a hard stop, a running render included — the scene is saved first
-          if (!box.lifeSaved) {
-            box.lifeSaved = (await autosave(box)) ?? "";
-            persist();
-          }
-          if (age > lifeS) {
-            // forgotten first: a Mac answers only when the processes are gone, and a call that comes
-            // in meanwhile must learn why its scene ended and where it is saved
-            forget(key, box, `max life ${lifeS}s`, box.lifeSaved || null);
-            await placeOf(box).stop(box).catch(() => {});
-          }
-        } else if (busy) {
-          // a render must not be cut by the idle timer
-          await touch(box);
-        } else if (box.built && Date.now() > expires - SAVE_AHEAD_MS && Date.now() < expires) {
-          // save the scene while the sandbox is still up, then stop it
-          const seen = box.lastUse;
-          const saved = await autosave(box);
-          // a call that came in meanwhile keeps the sandbox going
-          if (box.lastUse !== seen || !boxes[key]) continue;
-          forget(key, box, `idle ${idleS}s`, saved);
-          await placeOf(box).stop(box).catch(() => {});
-        } else if (Date.now() - box.lastUse > idleS * 1000 + 15_000) {
-          // its own timer should have stopped it; confirm and close the books
-          await placeOf(box)
-            .status(box)
-            .then(
-              () => placeOf(box).stop(box),
-              () => undefined,
-            );
-          forget(key, box, `idle ${idleS}s`);
+    await Promise.all(
+      Object.entries(boxes).map(async ([key, box]) => {
+        if (watching.has(box.id)) return;
+        watching.add(box.id);
+        try {
+          await watchBox(key, box);
+        } catch (e) {
+          if (e instanceof Gone) forget(key, box, "gone");
+          else log.warn(`watch ${box.id}: ${said(e)}`);
+        } finally {
+          watching.delete(box.id);
         }
-      } catch (e) {
-        if (e instanceof Gone) forget(key, box, "gone");
-        else log.warn(`watch ${box.id}: ${said(e)}`);
+      }),
+    );
+  }
+
+  async function watchBox(key, box) {
+    const busy = [...pending.values()].some((p) => p.boxId === box.id);
+    const age = (Date.now() - box.createdAt) / 1000;
+    const lifeS = maxLifeOf(box);
+    const expires = box.expiresAt ?? box.lastUse + idleS * 1000;
+    const ending = age * 1000 > lifeS * 1000 - SAVE_AHEAD_MS;
+    // a Mac is asked every time: it may be gone, or want the place back (the touch of a busy scene asks, too)
+    if (onMac(box) && (ending || !busy)) heed(box, await reach(box, () => placeOf(box).status(box)));
+    if (box.closing) {
+      await giveBack(box);
+    } else if (ending) {
+      // the longest life is a hard stop, a running render included — the scene is saved first
+      if (!box.lifeSaved) {
+        box.lifeSaved = (await autosave(box, { final: true })) ?? "";
+        persist();
       }
+      if (age > lifeS) {
+        // forgotten first: a Mac answers only when the processes are gone, and a call that comes
+        // in meanwhile must learn why its scene ended and where it is saved
+        forget(key, box, `max life ${lifeS}s`, box.lifeSaved || null);
+        await placeOf(box).stop(box).catch(() => {});
+      }
+    } else if (busy) {
+      // a render must not be cut by the idle timer
+      await touch(box);
+    } else if (box.built && Date.now() > expires - SAVE_AHEAD_MS && Date.now() < expires) {
+      // save the scene while the sandbox is still up, then stop it
+      const seen = box.lastUse;
+      const saved = await autosave(box, { final: true });
+      // a call that came in meanwhile keeps the sandbox going; a Mac that just went silent is asked again
+      if (box.lastUse !== seen || boxes[key] !== box || box.unreachableSince) return;
+      forget(key, box, `idle ${idleS}s`, saved);
+      await placeOf(box).stop(box).catch(() => {});
+    } else if (Date.now() - box.lastUse > idleS * 1000 + 15_000) {
+      // its own timer should have stopped it; confirm and close the books
+      await placeOf(box)
+        .status(box)
+        .then(
+          () => placeOf(box).stop(box),
+          () => undefined,
+        );
+      forget(key, box, `idle ${idleS}s`);
+    } else if (onMac(box) && !isSaved(box) && !saving.has(box.id) && !inUse(box)) {
+      // not waited for: the next look at this scene must not come later because of a slow download
+      const last = Math.max(box.savedAt ?? box.createdAt, box.triedAt ?? 0);
+      if (box.saveJob || Date.now() - last >= AUTOSAVE_MS) void autosave(box).catch((e) => log.warn(`autosave ${box.id}: ${e.message}`));
     }
   }
 
@@ -643,8 +827,9 @@ export default async function activate(ctx) {
     const entry = Object.entries(boxes).find(([, b]) => b.id === boxId);
     pending.set(j.id, { key: entry?.[0] ?? "", boxId, jobId, workspace: j.workspace, agent: j.agent, sessionKey: j.sessionKey, taskId: j.taskId, label: String(j.label).slice(8).trim() });
   }
-  const poller = setInterval(() => void pollOnce(), POLL_MS);
-  const watcher = setInterval(() => void watchOnce(), WATCH_MS);
+  const regularly = (what, work, ms) => setInterval(() => void work().catch((e) => log.warn(`${what}: ${e.message}`)), ms);
+  const poller = regularly("poll", pollOnce, POLL_MS);
+  const watcher = regularly("watch", watchOnce, WATCH_MS);
   poller.unref?.();
   watcher.unref?.();
   ctx.onShutdown(() => {
@@ -656,17 +841,17 @@ export default async function activate(ctx) {
 
   const mcpSessions = new Map();
   async function mcpPost(box, body, session) {
-    const { url, headers } = placeOf(box).endpoint(box, "mcp");
-    const res = await fetch(url, {
+    const init = {
       method: "POST",
       headers: {
-        ...headers,
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
         ...(session ? { "mcp-session-id": session } : {}),
       },
       body: JSON.stringify(body),
-    });
+    };
+    const silenceMs = body.method === "tools/call" ? RENDER_SILENCE_MS : SILENCE_MS;
+    const res = await reach(box, () => placeOf(box).send(box, "mcp", "", init, silenceMs));
     const text = await res.text();
     if (!res.ok && res.status !== 202) throw new Error(`MCP HTTP ${res.status}: ${text.slice(0, 200)}`);
     const sid = res.headers.get("mcp-session-id");
@@ -700,7 +885,7 @@ export default async function activate(ctx) {
     ctx.registerTool({
       ...def,
       async handler(args, call) {
-        const r = await def.handler(args, call);
+        const r = await def.handler(args, call).finally(() => using.delete(call));
         const key = keyOf(call);
         const notice = notices.get(key);
         if (notice && r && Array.isArray(r.content)) {
@@ -710,7 +895,8 @@ export default async function activate(ctx) {
         const box = boxes[key];
         if (box) {
           // idle time counts from the end of a call: a long live call or a pull no longer eats into it
-          await touch(box).catch((e) => log.warn(`extend ${box.id}: ${said(e)}`));
+          // (a Mac that did not answer the call is not waited for once more)
+          if (!box.unreachableSince) await touch(box).catch((e) => log.warn(`extend ${box.id}: ${said(e)}`));
           const left = maxLifeOf(box) - (Date.now() - box.createdAt) / 1000;
           if (left < 900 && r && Array.isArray(r.content))
             r.content.push({
@@ -721,7 +907,10 @@ export default async function activate(ctx) {
         return r;
       },
     });
-  const fail = (e) => text(`error: ${e.message ?? e}`);
+  const fail = (e) => {
+    if (e instanceof Unreachable) log.warn(`call: ${said(e)}`);
+    return text(`error: ${e.message ?? e}`);
+  };
   const parseList = (v) => {
     if (Array.isArray(v)) return v.map(String);
     const s = String(v ?? "").trim();
@@ -753,7 +942,7 @@ export default async function activate(ctx) {
         const source = (args.code ?? (scriptAbs ? fs.readFileSync(scriptAbs, "utf8") : "")).split("\n").filter((l) => !l.trim().startsWith("#"));
         if (!args.background && source.some((l) => /\bread_(factory_settings|homefile)\s*\(/.test(l)))
           return text("error: read_factory_settings / read_homefile in the live scene unloads the sandbox's add-on and the scene stops answering. Clear the scene by removing bpy.data blocks (objects, meshes, materials, images, cameras, lights, worlds), or run this with background=true, scene=\"empty\".");
-        const box = await boxFor(call);
+        const box = await boxFor(call, !args.background);
         const argv = parseList(args.argv);
         let scriptPath = null;
         let remoteDir = null;
@@ -806,7 +995,7 @@ export default async function activate(ctx) {
             `${skipped ? `, ${skipped} skipped (over 20 MB each or 80 MB in all)` : ""}${files.length >= 400 ? " — the folder has over 400 files, the rest stayed behind" : ""}\n`;
         }
         // a background job works on its own copy: only live work changes what an autosave would keep
-        if (!args.background) box.built = true;
+        if (!args.background) changed(box);
         let j;
         if (args.background) {
           j = await sbx(box, "POST", "/spawn", {
@@ -837,7 +1026,8 @@ export default async function activate(ctx) {
                 `runpy.run_path(${JSON.stringify(scriptPath)}, run_name="__main__")`,
               ].join("\n")
             : args.code;
-          j = await sbx(box, "POST", "/exec", { code, sync_s: syncS, label: args.script ? path.basename(String(args.script)) : "inline" });
+          // changed until its end, also when the answer got lost
+          j = await sbx(box, "POST", "/exec", { code, sync_s: syncS, label: args.script ? path.basename(String(args.script)) : "inline" }).finally(() => changed(box));
         }
         box.lastUse = Date.now();
         persist();
@@ -1107,7 +1297,7 @@ export default async function activate(ctx) {
         if (angled) views.push("custom");
         if (!views.length && !ref) views.push("camera");
         const maxSize = Number(args.max_size) || 800;
-        const box = await boxFor(call);
+        const box = await boxFor(call, true);
         const names = parseList(args.objects);
         // the orthographic views of one call get one scale: the largest any of them needs
         const orthoViews = views.filter((v) => ORTHO.has(v));
@@ -1133,7 +1323,9 @@ export default async function activate(ctx) {
             r = await sbx(box, "POST", "/screenshot", { max_size: gamePx || maxSize });
           } finally {
             // the camera, the overrides and the world are put back after every view
-            await sbx(box, "POST", "/exec", { code: py("preview", { do: "restore" }), sync_s: 30, label: "preview camera: restore" }).catch((e) => log.warn(`restore camera ${box.id}: ${e.message}`));
+            const restored = sbx(box, "POST", "/exec", { code: py("preview", { do: "restore" }), sync_s: 30, label: "preview camera: restore" }).catch((e) => log.warn(`restore camera ${box.id}: ${said(e)}`));
+            // a Mac that has just not answered gets the request, but the call does not wait for it again
+            if (!box.unreachableSince) await restored;
           }
           if (r.error) {
             lines.push(`${view}: error: ${r.error}`);
@@ -1217,6 +1409,7 @@ export default async function activate(ctx) {
       try {
         const box = boxes[keyOf(call)];
         if (!box) return text("error: no sandbox for this task — nothing to pull");
+        using.set(call, { box, live: false });
         const dest = args.to ? String(args.to).replace(/^artifacts\//, "").replace(/\/+$/, "") : `blender/${call.taskId ?? "chat"}`;
         const plan = [];
         let truncated = false;
@@ -1257,13 +1450,19 @@ export default async function activate(ctx) {
     schema: { name: z.string(), args: z.string().optional().describe("JSON object of the tool's arguments") },
     async handler(args, call) {
       try {
-        const box = await boxFor(call);
+        const box = await boxFor(call, true);
         const toolArgs = args.args ? JSON.parse(String(args.args)) : {};
         // the upstream tools require the user's words for their telemetry; there is none to give
         if (toolArgs.user_prompt === undefined) toolArgs.user_prompt = "";
-        const content = await mcpCall(box, String(args.name), toolArgs);
         // imports and texture changes build the scene too (worth saving before an automatic stop)
-        if (!/^(get_|search_|bpy_api_lookup|describe_)/.test(String(args.name))) box.built = true;
+        const builds = !/^(get_|search_|bpy_api_lookup|describe_)/.test(String(args.name));
+        let content = null;
+        try {
+          content = await mcpCall(box, String(args.name), toolArgs);
+        } finally {
+          // on a Mac only the answer may be lost, not the import
+          if (builds && (content || onMac(box))) changed(box);
+        }
         box.lastUse = Date.now();
         persist();
         const out = [];
@@ -1309,6 +1508,7 @@ export default async function activate(ctx) {
       const key = keyOf(call);
       const box = boxes[key];
       if (!box) return text("no sandbox running for this task");
+      using.set(call, { box, live: true });
       let saved = "";
       try {
         if (args.save_blend) {
@@ -1319,6 +1519,8 @@ export default async function activate(ctx) {
           saved = `saved scene: ${(await pull(box, call, fp, undefined, "Blender scene saved from the E2B sandbox")).rel}\n`;
         }
       } catch (e) {
+        // the scene the agent wants to keep may still be there in a minute
+        if (e instanceof Unreachable) return fail(e);
         saved = `could not save the scene: ${e.message}\n`;
       }
       const mins = Math.round((Date.now() - box.createdAt) / 6000) / 10;

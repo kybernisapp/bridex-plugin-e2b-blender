@@ -3,10 +3,14 @@
  * host/bxhost.py). index.mjs talks to a scene through the same calls in both:
  *
  *   start(meta, timeoutS)   opens a scene -> the fields of its box that this place needs
+ *                           (Macs may all refuse: theirs answers {scene, reasons}, see createMac)
  *   touch(box, seconds)     the scene lives that long from now -> {closing, reason}
  *   status(box)             -> {closing, reason}: its host is about to close it, and why
  *   stop(box)
  *   endpoint(box, door)     -> {url, headers} of its job and file API ("api") or its MCP server ("mcp")
+ *   send(box, door, path, init, silenceMs)
+ *                           fetch at that door. A Mac that sends nothing for silenceMs is given up on;
+ *                           E2B's proxy answers for a sandbox that is gone, so the cloud needs no limit
  */
 
 /** The scene does not exist any more. `reason`: why its host closed it, when it said so. */
@@ -31,6 +35,10 @@ export function createCloud({ e2b, template }) {
     // E2B announces nothing: a sandbox is there or gone
     return { closing: false, reason: null };
   };
+  const endpoint = (box, door) => {
+    const at = (port) => `https://${port}-${box.id}.${box.domain || "e2b.app"}`;
+    return { url: door === "mcp" ? `${at(8000)}/mcp` : at(8001), headers: { "e2b-traffic-access-token": box.traffic } };
+  };
   return {
     async start(meta, timeoutS) {
       const s = await e2b("POST", "/sandboxes", {
@@ -45,9 +53,10 @@ export function createCloud({ e2b, template }) {
     touch: (box, seconds) => ask("POST", box, "/timeout", { timeout: seconds }),
     status: (box) => ask("GET", box),
     stop: (box) => ask("DELETE", box),
-    endpoint(box, door) {
-      const at = (port) => `https://${port}-${box.id}.${box.domain || "e2b.app"}`;
-      return { url: door === "mcp" ? `${at(8000)}/mcp` : at(8001), headers: { "e2b-traffic-access-token": box.traffic } };
+    endpoint,
+    send(box, door, p, init) {
+      const { url, headers } = endpoint(box, door);
+      return fetch(`${url}${p}`, { ...init, headers: { ...headers, ...init.headers } });
     },
   };
 }
@@ -69,9 +78,24 @@ const NOT_THE_HOST = "something else answers at its address";
 /** The host answered, and the answer is no. */
 class Refused extends Error {}
 
+/** Why a request got no answer, in words without its address or key. */
+const failure = (e, ms) => (e.name === "TimeoutError" ? `no answer in ${ms / 1000} s` : `no connection (${e.cause?.code ?? e.cause?.message ?? e.message})`);
+
+// the agent reads what to do, the log also `cause`: a refused key is not a Mac that is off
+const unreachable = (cause) => new Unreachable("the Mac running this scene does not answer — try again in a minute", { cause });
+
+const parsed = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null; // not from the host: something in between, or another server
+  }
+};
+
 /**
  * hosts: [{id, url, token}], asked in this order. versions: {protocol, blender, mcp}, what a host must have.
- * start() returns null when no host took the scene; `lastReasons` [{id, reason}] says why.
+ * start() returns {scene, reasons}: `scene` is null when no host took it, `reasons` [{id, reason}] says why
+ * those asked before did not.
  */
 export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Date.now }) {
   const leftAlone = new Map(); // host id -> {until, reason}
@@ -90,15 +114,9 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
       });
       text = await res.text();
     } catch (e) {
-      throw new Unreachable(e.name === "TimeoutError" ? `no answer in ${limitMs / 1000} s` : `no connection (${e.cause?.code ?? e.cause?.message ?? e.message})`);
+      throw new Unreachable(failure(e, limitMs));
     }
-    let data = null;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      /* not from the host: something in between, or another server */
-    }
-    return { status: res.status, data: data ?? {} };
+    return { status: res.status, data: parsed(text) ?? {} };
   }
 
   async function open(host, meta, timeoutS) {
@@ -124,24 +142,71 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
     return host;
   };
 
+  const gone = ({ reason }) => new Gone(`this scene was closed by its host${reason ? `: ${reason}` : ""} — the next call opens a new one`, reason ?? null);
+
+  const endpoint = (box, door) => {
+    const host = hostOf(box);
+    return { url: `${host.url}/scenes/${box.id}/${door}`, headers: { authorization: `Bearer ${host.token}` } };
+  };
+
+  /**
+   * The answer is read here to its end: a Mac can also vanish in the middle of a file. The limit is on
+   * the silence between two pieces, not on the whole transfer, whose size nobody knows.
+   */
+  async function send(box, door, p, init, silenceMs) {
+    const { url, headers } = endpoint(box, door);
+    const quiet = new AbortController();
+    let timer;
+    const listen = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => quiet.abort(new DOMException("silence", "TimeoutError")), silenceMs);
+    };
+    let res;
+    const chunks = [];
+    listen();
+    try {
+      res = await fetch(`${url}${p}`, { ...init, headers: { ...headers, ...init.headers }, redirect: "error", signal: quiet.signal });
+      for await (const chunk of res.body ?? []) {
+        chunks.push(chunk);
+        listen();
+      }
+    } catch (e) {
+      throw unreachable(failure(e, silenceMs));
+    } finally {
+      clearTimeout(timer);
+    }
+    // copied once: the last save of a scene can be large
+    const body = new Uint8Array(chunks.reduce((n, chunk) => n + chunk.length, 0));
+    let end = 0;
+    for (const chunk of chunks) {
+      body.set(chunk, end);
+      end += chunk.length;
+    }
+    const text = () => new TextDecoder().decode(body);
+    if (!res.ok) {
+      const data = parsed(text());
+      if (res.status === 410 || (res.status === 404 && data?.error === "no such scene")) throw gone(data ?? {});
+      // the key is refused, or a gateway answers for a host that is not there: the host itself says why in JSON
+      if (res.status === 401 || (res.status >= 502 && !data)) throw unreachable(`HTTP ${res.status}`);
+    }
+    // the part of a Response that index.mjs reads
+    return { ok: res.ok, status: res.status, headers: res.headers, text: async () => text(), arrayBuffer: async () => body.buffer };
+  }
+
   async function askScene(limitMs, method, box, rest = "", body) {
     const host = hostOf(box);
-    // the agent reads what to do, the log also `cause`: a refused key is not a Mac that is off
-    const unreachable = (cause) => new Unreachable("the Mac running this scene does not answer — try again in a minute", { cause });
     const { status, data } = await ask(host, limitMs, method, `/scenes/${box.id}${rest}`, body).catch((e) => {
       throw unreachable(e.message);
     });
-    if (status === 404 || status === 410) throw new Gone(`its Mac has no scene ${box.id}`, data.reason ?? null);
+    if (status === 404 || status === 410) throw gone(data);
     if (status !== 200) throw unreachable(`HTTP ${status}`);
     if (method === "DELETE" ? !data.ok : data.id !== box.id) throw unreachable(NOT_THE_HOST);
     return { closing: data.status === "closing", reason: data.reason ?? null };
   }
 
-  const mac = {
-    lastReasons: [],
+  return {
     async start(meta, timeoutS) {
       const reasons = [];
-      let started = null;
       for (const host of hosts) {
         const pause = leftAlone.get(host.id);
         if (pause && now() < pause.until) {
@@ -149,25 +214,20 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
           continue;
         }
         try {
-          started = { place: "mac", host: host.id, id: await open(host, meta, timeoutS) };
-          break;
+          return { scene: { place: "mac", host: host.id, id: await open(host, meta, timeoutS) }, reasons };
         } catch (e) {
           if (!(e instanceof Refused)) leftAlone.set(host.id, { until: now() + LEFT_ALONE_MS, reason: e.message });
           reasons.push({ id: host.id, reason: e.message });
         }
       }
-      mac.lastReasons = reasons;
-      return started;
+      return { scene: null, reasons };
     },
     touch: (box, seconds) => askScene(ASK_MS, "POST", box, "/timeout", { timeout: Math.min(seconds, MAX_TIMEOUT_S) }),
     status: (box) => askScene(ASK_MS, "GET", box),
     stop: (box) => askScene(STOP_MS, "DELETE", box),
-    endpoint(box, door) {
-      const host = hostOf(box);
-      return { url: `${host.url}/scenes/${box.id}/${door}`, headers: { authorization: `Bearer ${host.token}` } };
-    },
+    endpoint,
+    send,
   };
-  return mac;
 }
 
 /**

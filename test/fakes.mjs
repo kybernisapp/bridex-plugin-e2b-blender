@@ -24,6 +24,12 @@ const json = (status, body) => ({ status, headers: { "content-type": "applicatio
 class FakeScene {
   files = new Map();
   jobs = new Map();
+  saves = 0; // how many times the scene was written to a file
+  waiting = []; // saves behind live code: Blender does one thing after the other
+  blend = "blend"; // what a save writes, and the size it claims to have
+  blendMB = 1;
+  empty = false; // nothing but what Blender starts with
+  broken = null; // the error of a save
 
   api(method, target, body) {
     const u = new URL(target, "http://scene");
@@ -45,10 +51,12 @@ class FakeScene {
       return json(200, { path: "/work/previews/preview-1.png", width: 800, height: 600, elapsed_s: 1.5 });
     }
     const job = { id: `bj-${this.jobs.size + 1}`, kind: u.pathname === "/spawn" ? "background" : "live", label: args.label, status: "done", result: "", error: null, elapsed_s: 1 };
-    const saved = /save_as_mainfile\(filepath="([^"]+)"/.exec(args.code ?? "");
-    if (saved) {
-      this.files.set(saved[1], Buffer.from("blend"));
-      job.result = "saved";
+    if (/save_as_mainfile/.test(args.code ?? "")) {
+      const live = [...this.jobs.values()].some((j) => j.kind === "live" && j.status === "running");
+      if (live) {
+        job.status = "running";
+        this.waiting.push(() => this.#save(job, args.code));
+      } else this.#save(job, args.code);
     }
     // a script asks for a job longer than the call waits
     if (/# long/.test(args.code)) job.status = "running";
@@ -56,8 +64,19 @@ class FakeScene {
     return json(200, job);
   }
 
+  #save(job, code) {
+    if (this.broken) return Object.assign(job, { status: "failed", error: this.broken });
+    job.status = "done";
+    if (this.empty) return void (job.result = "empty");
+    const limit = Number(/getsize\([^)]*\) <= (\d+)/.exec(code)?.[1] ?? Infinity);
+    this.files.set(/save_as_mainfile\(filepath="([^"]+)"/.exec(code)[1], Buffer.from(this.blend));
+    this.saves++;
+    job.result = this.blendMB * 1024 ** 2 <= limit ? "saved" : "too big";
+  }
+
   finish(id) {
     Object.assign(this.jobs.get(id), { status: "done", result: "rendered", elapsed_s: 42 });
+    for (const save of this.waiting.splice(0)) save();
   }
 
   mcp(body) {
@@ -102,6 +121,7 @@ export class FakeHost {
   requests = [];
   scenes = new Map();
   closed = new Map(); // id -> reason
+  closing = new Map(); // id -> reason: the host wants the place back, requests still pass
   versions = { protocol: 1, blender: BLENDER, mcp: MCP_FOR_BLENDER };
   full = null; // the reason not to accept, said by GET /health
   mode = "up"; // or "silent": takes the connection and never answers; "reset": breaks it
@@ -172,7 +192,7 @@ export class FakeHost {
       this.shut(id, "deleted");
       return json(200, { ok: true });
     }
-    return json(200, { id, status: "up", reason: null, expires_at: 0 });
+    return json(200, { id, status: this.closing.has(id) ? "closing" : "up", reason: this.closing.get(id) ?? null, expires_at: 0 });
   }
 
   shut(id, reason) {
@@ -191,7 +211,8 @@ export async function until(what, condition) {
 
 /**
  * The world of one test. The clock (Date) and the plugin's intervals stand still until `pass`;
- * setTimeout and AbortSignal.timeout run in real time.
+ * setTimeout and AbortSignal.timeout run in real time, or 1000 times faster with `hurry`: then a
+ * test does not wait for the plugin to give up on a silent Mac.
  */
 export function world(t) {
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now: START });
@@ -215,7 +236,10 @@ export function world(t) {
   });
   // the plugin looks at a running build again and again: that must not keep the test process alive
   const later = globalThis.setTimeout;
-  t.mock.method(globalThis, "setTimeout", (...args) => later(...args).unref());
+  const soon = (ms) => (w.hurry && ms >= 1000 ? ms / 1000 : ms);
+  t.mock.method(globalThis, "setTimeout", (f, ms, ...args) => later(f, soon(ms), ...args).unref());
+  const limit = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", (ms) => limit.call(AbortSignal, soon(ms)));
   t.mock.method(Template, "buildInBackground", async () => ({ templateId: "tpl", buildId: "build" }));
   t.mock.method(Template, "getBuildStatus", async () => ({ status: "building" }));
 
@@ -224,6 +248,7 @@ export function world(t) {
   const w = {
     e2b,
     home,
+    hurry: false,
     logs: [],
     usage: [],
     wakes: [],

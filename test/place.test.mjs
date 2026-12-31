@@ -420,10 +420,10 @@ test("the log says why a Mac does not answer, without its key", async (t) => {
   await plugin.call("blender_python", { code: "# long", background: true });
   const key = mac.token;
   mac.token = "changed";
-  await plugin.call("blender_job"); // extends the scene at its end
+  await plugin.call("blender_job");
   await w.pass(20);
-  const warned = (start) => w.logs.find((l) => l.startsWith(`warn: ${start} ${SCENE}`));
-  for (const start of ["extend", "watch"]) assert.match(warned(start) ?? "", /does not answer.*\(HTTP 401\)$/);
+  const warned = (start) => w.logs.find((l) => l.startsWith(`warn: ${start}`));
+  for (const start of ["call: ", `watch ${SCENE}`]) assert.match(warned(start) ?? "", /does not answer.*\(HTTP 401\)$/);
   assert.ok(!w.logs.join().includes(key));
 });
 
@@ -448,7 +448,8 @@ test("a scene on a Mac has its own longest life", async (t) => {
   const plugin = await w.plugin({ mac_hosts: [mac.config], max_life_s: 600, mac_max_life_s: 3600 });
   await plugin.call("blender_python", { code: "print(1)" });
   await w.pass(1000);
-  assert.equal(await plugin.call("blender_python", { code: "print(1)" }), ANSWERS[1]);
+  // no word about a new sandbox (the saves on schedule take job numbers, too)
+  assert.match(await plugin.call("blender_python", { code: "print(1)" }), /^job bj-\d+ \(live scene\): done/);
   await w.pass(1000);
   await plugin.call("blender_python", { code: "print(1)" });
   await w.pass(1000);
@@ -547,17 +548,20 @@ test("createMac: touch, status and stop", async () => {
 test("createMac: only a Mac that did not answer is left alone, for 60 s", async () => {
   let time = 0;
   let now = [500, "oops"];
+  let last;
   const { mac, asked } = macWith(() => now, { now: () => time });
   const asks = async () => {
     asked.length = 0;
-    assert.equal(await mac.start({}, 60), null);
+    const { scene, reasons } = await mac.start({}, 60);
+    assert.equal(scene, null);
+    last = reasons;
     return asked.length;
   };
   assert.equal(await asks(), 1);
-  assert.deepEqual(mac.lastReasons, [{ id: "mac-1", reason: "HTTP 500" }]);
+  assert.deepEqual(last, [{ id: "mac-1", reason: "HTTP 500" }]);
   time = 59_000;
   assert.equal(await asks(), 0);
-  assert.deepEqual(mac.lastReasons, [{ id: "mac-1", reason: "HTTP 500" }]);
+  assert.deepEqual(last, [{ id: "mac-1", reason: "HTTP 500" }]);
   time = 61_000;
   now = [503, { reason: "no room" }];
   assert.equal(await asks(), 1);
@@ -580,9 +584,8 @@ test("createMac: opening a scene may take 40 s, not more", async (t) => {
       return Response.json({ ok: true, protocol: 1, accepting: true });
     },
   });
-  assert.equal(await mac.start({}, 60), null);
+  assert.deepEqual(await mac.start({}, 60), { scene: null, reasons: [{ id: "mac-1", reason: "no answer in 40 s" }] });
   assert.deepEqual(limits, [3_000, 40_000]);
-  assert.deepEqual(mac.lastReasons, [{ id: "mac-1", reason: "no answer in 40 s" }]);
 });
 
 test("createMac: a redirect is not followed", async (t) => {
