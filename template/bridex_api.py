@@ -33,6 +33,10 @@ from urllib.parse import parse_qs, urlparse
 BLENDER = os.environ.get("BLENDER_BIN", "/opt/blender/blender")
 ADDON = ("127.0.0.1", int(os.environ.get("BLENDER_PORT", "9876")))
 WORK = os.environ.get("BRIDEX_WORK", "/work")
+# set by a host that runs many scenes on one machine: the address to listen on, and
+# a JSON list of extra Blender arguments for every /spawn
+BIND = os.environ.get("BRIDEX_BIND", "0.0.0.0")
+BLENDER_ARGS = json.loads(os.environ.get("BRIDEX_BLENDER_ARGS", "[]"))
 TAIL = 6000
 
 jobs = {}
@@ -270,7 +274,7 @@ class H(BaseHTTPRequestHandler):
                     f"sys.path.insert(0, {os.path.dirname(script)!r})\n"
                     f"runpy.run_path({script!r}, run_name='__main__')\n"
                 )
-            cmd = [BLENDER, "-b"] + ([blend] if blend else ["--factory-startup"]) + [
+            cmd = [BLENDER, "-b"] + ([blend] if blend else ["--factory-startup"]) + BLENDER_ARGS + [
                 "--python-exit-code", "1", "--python", boot]
             threading.Thread(target=run_spawn, args=(job, cmd, body.get("cwd") or WORK, snapshot), daemon=True).start()
             return self._json(200, wait_for(job, body.get("sync_s", 0)))
@@ -308,4 +312,4 @@ if __name__ == "__main__":
     os.makedirs(WORK, exist_ok=True)
     port = int(os.environ.get("API_PORT", "8001"))
     print(f"bridex api on :{port}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
+    ThreadingHTTPServer((BIND, port), H).serve_forever()

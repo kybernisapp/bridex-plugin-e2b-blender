@@ -1,11 +1,11 @@
-# e2b-blender — Blender in an E2B sandbox for Bridex agents.
+# e2b-blender — Blender in an E2B sandbox, or on an own Mac, for Bridex agents.
 # kind MUST stay "integration": the plugin wakes agents when background jobs
 # finish, writes artifacts with provenance and records spend — in-process
 # facilities a catalog "tool" plugin (out of process) does not get.
 name: e2b-blender
-version: 0.4.0
+version: 0.5.0
 kind: integration
-description: Blender for agents in an isolated cloud sandbox (E2B) — Python in a live scene, script files from skills, long renders that run in the background and wake the agent, previews, files in and out of artifacts.
+description: Blender for agents in an isolated cloud sandbox (E2B) or on your own Mac with a GPU — Python in a live scene, script files from skills, long renders that run in the background and wake the agent, previews, files in and out of artifacts.
 entry: index.mjs
 config_schema:
   type: object
@@ -26,13 +26,39 @@ config_schema:
       title: Stop after idle, seconds
       default: 1200
       minimum: 60
-      description: The live scene is lost when the sandbox stops — a model thinking 10–15 min between calls needs the room; an idle sandbox costs cents
+      description: The live scene ends when the sandbox stops, in the cloud and on an own Mac — it is saved to artifacts first, but the agent has to load it again. A model thinking 10–15 min between calls needs the room; an idle sandbox costs cents
     max_life_s:
       type: integer
-      title: Longest sandbox life, seconds
+      title: Longest sandbox life in the cloud, seconds
       default: 3600
       minimum: 300
-      description: A sandbox is stopped after this even while busy (E2B Hobby allows 1 h, Pro 24 h)
+      description: A cloud sandbox is stopped after this even while busy (E2B Hobby allows 1 h, Pro 24 h). The scene is saved up to 2 min before, unless code is running in it
+    mac_hosts:
+      type: array
+      title: Own Macs
+      description: Macs that run the Blender host of this plugin (host/). A new scene opens on the first one with room, in the cloud when there is none. Empty — only the cloud. Before you clear the list, wait until Check shows no open scene on the Mac — they would end without a last save
+      items:
+        type: object
+        required: [id, url, token]
+        properties:
+          id:
+            type: string
+            title: Name
+            description: Any short name, different for every Mac — logs and saved scenes use it, so keep it
+          url:
+            type: string
+            title: Address
+            placeholder: http://192.0.2.10:8790
+          token:
+            type: string
+            title: Key of this instance
+            secret: true
+    mac_max_life_s:
+      type: integer
+      title: Longest scene life on an own Mac, seconds
+      default: 14400
+      minimum: 300
+      description: A scene on an own Mac is stopped after this even while busy, saved the same way. There a changed scene is also saved every 10 min, because a Mac can go away without a word — one over 200 MB only before it closes
     sync_s:
       type: integer
       title: Wait inline up to, seconds
@@ -44,4 +70,4 @@ config_schema:
       type: number
       title: Sandbox price per hour, USD
       default: 0.33
-      description: 4 vCPU / 8 GB at E2B list prices — turns sandbox time into spend
+      description: 4 vCPU / 8 GB at E2B list prices — turns sandbox time into spend. Time on an own Mac is recorded at 0
