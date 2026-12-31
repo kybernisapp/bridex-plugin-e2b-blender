@@ -265,8 +265,8 @@ class Host:
     def health(self) -> dict:
         with self.lock:
             reason = self._refusal()
-            return {"ok": True, **self.versions, "scenes": len(self.scenes), "jobs": self._jobs(),
-                    "cpu_renders": self.cpu_renders, "accepting": reason is None, "reason": reason}
+            return {"ok": True, **self.versions, "scenes": len(self.scenes), "max_scenes": self.limits.max_scenes,
+                    "jobs": self._jobs(), "cpu_renders": self.cpu_renders, "accepting": reason is None, "reason": reason}
 
     def open(self, owner: str, body: dict) -> dict:
         seconds = lifetime(body)

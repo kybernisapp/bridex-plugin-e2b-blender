@@ -155,7 +155,8 @@ test("with Macs the descriptions do not say that there is no GPU, the rest is un
     "Some sandboxes have a GPU, others do not: the first answer says which one you got. " +
       `One with a GPU runs on a Mac of this instance's owner; "sandbox" in these texts means it too. ` +
       "Render with Cycles (low samples for previews); EEVEE is fast with a GPU (0.4 s for a small frame) and very slow without one. " +
-      'A bake uses the GPU only when the script sets scene.cycles.device = "GPU".',
+      'A bake uses the GPU only when the script sets scene.cycles.device = "GPU". ' +
+      "On a Mac, shell commands and other system programs that a script starts do not see /work and /tmp: use Python for files there.",
   );
   change("blender_preview", "a quick Cycles CPU render", "a quick Cycles render");
   change("blender_tool", "rendered is EEVEE on the CPU, ~30 s", "rendered is EEVEE, ~30 s without a GPU");
@@ -272,12 +273,11 @@ test("a scene with nothing to save: the last save is that of an earlier one, and
 
 test("the check names every Mac and stays green without them", async (t) => {
   const w = world(t);
-  const [ready, plain, old, full, key, silent, off] = await Promise.all(["ready", "plain", "old", "full", "key", "silent", "off"].map((id) => w.host(id)));
-  const macs = [ready, plain, old, full, key, silent, off];
+  const [ready, older, old, full, key, silent, off] = await Promise.all(["ready", "older", "old", "full", "key", "silent", "off"].map((id) => w.host(id)));
+  const macs = [ready, older, old, full, key, silent, off];
   const configs = macs.map((m) => m.config);
-  // host/bxhost.py does not tell its max_scenes yet
-  ready.load = { scenes: 2, max_scenes: 6 };
-  plain.load = { scenes: 2 };
+  ready.load = { scenes: 2 };
+  older.load = { scenes: 2, max_scenes: undefined }; // a host that does not tell its limit
   old.versions = { ...old.versions, blender: "5.2.2" };
   full.full = "all 6 scenes are open";
   key.token = "another";
@@ -291,7 +291,7 @@ test("the check names every Mac and stays green without them", async (t) => {
   assert.deepEqual(message.split("\n"), [
     `template ${templateName()} (this plugin's own, the same name in every account) is built in this E2B account and ready`,
     "ready: ready, 2 of 6 scenes",
-    "plain: ready, 2 scene(s) open",
+    "older: ready, 2 scene(s) open",
     `old: Blender 5.2.2, needs ${BLENDER}`,
     "full: all 6 scenes are open",
     "key: refuses the key of this instance",
@@ -308,5 +308,5 @@ test("the check is red without the template, whatever the Macs say", async (t) =
   const mac = await w.host();
   const { ok, message } = await (await w.plugin({ mac_hosts: [mac.config] })).check();
   assert.equal(ok, false);
-  assert.match(message, /^The Blender sandbox template is being built .*\nmac-1: ready, 0 scene\(s\) open$/);
+  assert.match(message, /^The Blender sandbox template is being built .*\nmac-1: ready, 0 of 6 scenes$/);
 });

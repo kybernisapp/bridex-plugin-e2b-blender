@@ -162,7 +162,7 @@ class Opening(HostTest):
         self.assertEqual(self.ask("GET", f"/scenes/{body['id']}"), (200, {
             "id": body["id"], "status": "up", "reason": None, "expires_at": self.now + 600}))
         self.host.tick()
-        self.assertEqual(self.health(), {"ok": True, **VERSIONS, "scenes": 1, "jobs": 0, "cpu_renders": 2,
+        self.assertEqual(self.health(), {"ok": True, **VERSIONS, "scenes": 1, "max_scenes": 6, "jobs": 0, "cpu_renders": 2,
                                          "accepting": True, "reason": None})
 
     def test_the_seventh_scene(self):

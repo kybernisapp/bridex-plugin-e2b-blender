@@ -176,7 +176,7 @@ export class FakeHost {
   #answer(req, body, res) {
     if (req.headers.authorization !== `Bearer ${this.token}`) return json(401, { error: "unknown key" });
     if (req.headers["transfer-encoding"]) return json(411, { error: "send the body with a Content-Length" });
-    if (req.url === "/health") return json(200, { ok: true, ...this.versions, scenes: this.scenes.size, jobs: 0, cpu_renders: 0, accepting: !this.full, reason: this.full, ...this.load });
+    if (req.url === "/health") return json(200, { ok: true, ...this.versions, scenes: this.scenes.size, max_scenes: 6, jobs: 0, cpu_renders: 0, accepting: !this.full, reason: this.full, ...this.load });
     if (req.url === "/scenes") {
       if (this.onOpen) return this.onOpen(res);
       const id = `mac-${String(this.scenes.size + this.closed.size + 1).padStart(12, "0")}`;

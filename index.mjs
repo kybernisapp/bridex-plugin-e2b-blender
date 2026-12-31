@@ -978,7 +978,8 @@ export default async function activate(ctx) {
       `${
         withMacs
           ? `Some sandboxes have a GPU, others do not: the first answer says which one you got. One with a GPU runs on a Mac of this instance's owner; "sandbox" in these texts means it too. ` +
-            `Render with Cycles (low samples for previews); EEVEE is fast with a GPU (0.4 s for a small frame) and very slow without one. A bake uses the GPU only when the script sets scene.cycles.device = "GPU".`
+            `Render with Cycles (low samples for previews); EEVEE is fast with a GPU (0.4 s for a small frame) and very slow without one. A bake uses the GPU only when the script sets scene.cycles.device = "GPU". ` +
+            "On a Mac, shell commands and other system programs that a script starts do not see /work and /tmp: use Python for files there."
           : "The sandbox has no GPU: render with Cycles (low samples for previews); EEVEE is very slow here."
       } In the live scene avoid edit mode (bpy.ops.object.mode_set(mode='EDIT')) — it has crashed the sandbox: build meshes with bmesh, edit armatures with background=true, scene="empty".\n` +
       `Look as you go: after each meaningful step (the blockout, proportions, a new part, UVs, the rig) take blender_preview from two or three angles and hold it against the reference before the next step — a mistake seen at the blockout costs one call, the same one found at the art gate costs a round.`,

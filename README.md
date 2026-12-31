@@ -182,7 +182,7 @@ Every request carries `Authorization: Bearer <key>`.
 
 | Request | Answer |
 |---|---|
-| `GET /health` | `{ok, protocol, blender, mcp, scenes, jobs, cpu_renders, accepting, reason}`; `cpu_renders` should stay 0 |
+| `GET /health` | `{ok, protocol, blender, mcp, scenes, max_scenes, jobs, cpu_renders, accepting, reason}`; `cpu_renders` should stay 0 |
 | `POST /scenes` `{timeout, protocol, blender, mcp, metadata}` | `{id, expires_at}`; 503 `{reason}`: no room; 409 `{reason}`: other versions |
 | `GET /scenes/<id>` | `{id, status, reason, expires_at}`; status `closing`: save it now |
 | `POST /scenes/<id>/timeout` `{timeout}` | the same; the scene lives that many seconds from now |
