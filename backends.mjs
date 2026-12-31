@@ -3,7 +3,8 @@
  * host/bxhost.py). index.mjs talks to a scene through the same calls in both:
  *
  *   start(meta, timeoutS)   opens a scene -> the fields of its box that this place needs
- *                           (Macs may all refuse: theirs answers {scene, reasons}, see createMac)
+ *                           (Macs take no meta and may all refuse: theirs is start(timeoutS) and
+ *                           answers {scene, reasons}, see createMac)
  *   touch(box, seconds)     the scene lives that long from now -> {closing, reason}
  *   status(box)             -> {closing, reason}: its host is about to close it, and why
  *   stop(box)
@@ -140,10 +141,10 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
     return health;
   }
 
-  async function open(host, meta, timeoutS) {
+  async function open(host, timeoutS) {
     await ready(host);
     // when this breaks off the scene may be open there: the host closes it when its time is over
-    const scene = await answer(host, OPEN_MS, "POST", "/scenes", { timeout: Math.min(timeoutS, MAX_TIMEOUT_S), ...versions, metadata: meta });
+    const scene = await answer(host, OPEN_MS, "POST", "/scenes", { timeout: Math.min(timeoutS, MAX_TIMEOUT_S), ...versions });
     if (!scene.id) throw new Unreachable("it opened a scene without an id");
     return scene.id;
   }
@@ -219,7 +220,7 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
   }
 
   return {
-    async start(meta, timeoutS) {
+    async start(timeoutS) {
       const reasons = [];
       for (const host of hosts) {
         const pause = leftAlone.get(host.id);
@@ -228,7 +229,7 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
           continue;
         }
         try {
-          return { scene: { place: "mac", host: host.id, id: await open(host, meta, timeoutS) }, reasons };
+          return { scene: { place: "mac", host: host.id, id: await open(host, timeoutS) }, reasons };
         } catch (e) {
           const why = { id: host.id, reason: e.message, brief: e instanceof Refused ? inShort(e.message) : "no answer" };
           if (!(e instanceof Refused)) leftAlone.set(host.id, { until: now() + LEFT_ALONE_MS, why });

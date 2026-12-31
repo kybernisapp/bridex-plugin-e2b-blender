@@ -159,6 +159,35 @@ test("a scene without work of the agent does not replace the last save", async (
   assert.ok((await plugin.call("blender_python", { code: "print(1)" })).includes(SAVE));
 });
 
+test("saves on schedule go one at a time, a last save waits for none of them", async (t) => {
+  const { w, mac, plugin } = await opened(t, { idle_s: 7200 });
+  for (const task of ["task-2", "task-3"]) await plugin.call("blender_python", { code: "print(1)" }, task);
+  await w.pass(590);
+  const slow = gate();
+  mac.hold = (req) => req.url.startsWith(`/scenes/${SCENE}/`) && req.url.endsWith("autosave.blend") && slow.shut;
+  await tick(t, 40);
+  assert.deepEqual([saves(mac), downloads(mac)], [1, 1]);
+  mac.closing.set(SECOND, "low memory");
+  await tick(t, 20);
+  await until("the last save", () => deletes(mac, SECOND));
+  assert.deepEqual([saves(mac), downloads(mac)], [2, 2]);
+  // the third one is in use when its turn comes: a preview has its own camera and materials in the scene
+  const shot = gate();
+  const first = mac.hold;
+  mac.hold = (req) => (req.url.endsWith("/screenshot") ? shot.shut : first(req));
+  const looking = plugin.call("blender_preview", { views: ["front"] }, "task-3");
+  await until("the screenshot", () => mac.lines.some((l) => l.endsWith("/screenshot")));
+  slow.open();
+  await tick(t, 40);
+  assert.deepEqual([saves(mac), downloads(mac)], [2, 2]);
+  shot.open();
+  await looking;
+  await w.pass(20);
+  assert.deepEqual([saves(mac), downloads(mac)], [3, 3]);
+  await w.pass(100);
+  assert.equal(saves(mac), 3);
+});
+
 test("in the cloud nothing is saved on schedule", async (t) => {
   const w = world(t);
   const plugin = await w.plugin({ idle_s: 3000 });
@@ -393,16 +422,36 @@ test("a silent Mac does not cost a cloud scene its save", async (t) => {
 // -- a host that wants the place back ---------------------------------------
 
 test("closing: the scene is saved and given back, the next call says why", async (t) => {
-  const { w, mac, plugin, work } = await opened(t);
-  await plugin.call("blender_python", { code: "# long", background: true });
+  const { w, mac, work } = await opened(t);
   mac.closing.set(SCENE, "low memory");
   await w.pass(40);
   assert.deepEqual([saves(mac), downloads(mac), deletes(mac)], [1, 1, 1]);
-  assert.match(w.settled[0].error, /closed by its host: low memory/);
   const answer = await work();
   assert.match(answer, /^\[A NEW sandbox was started: .*\(closed by its host: low memory\)/);
   assert.ok(answer.includes(SAVE));
   assert.ok(!(await work()).includes("low memory"));
+});
+
+test("closing while a background job runs: the scene is saved and stays for the job", async (t) => {
+  for (const [name, ends] of [["until it ends", true], ["until the host closes it", false]])
+    await t.test(name, async (t) => {
+      const { w, mac, plugin, scene, work } = await opened(t);
+      await plugin.call("blender_python", { code: "# long", background: true });
+      mac.closing.set(SCENE, "low memory");
+      await w.pass(60);
+      assert.deepEqual([saves(mac), downloads(mac), deletes(mac), w.settled], [1, 1, 0, []]);
+      assert.match(await work(), /^error: .*closed by its host: low memory/); // no new work in it
+      assert.equal(deletes(mac), 0);
+      if (ends) scene.finish("bj-2");
+      else mac.shut(SCENE, "low memory");
+      await w.pass(20);
+      assert.deepEqual([deletes(mac), w.settled.map((s) => s.status), w.wakes.length], ends ? [1, ["succeeded"], 1] : [0, ["failed"], 1]);
+      if (ends) {
+        assert.match(w.wakes[0].prompt, /this scene is being closed by its host: low memory/);
+        assert.doesNotMatch(w.wakes[0].prompt, /stays up/);
+      } else assert.match(w.settled[0].error, /closed by its host: low memory/);
+      assert.match(await work(), /\(closed by its host: low memory\).*autosave\.blend/);
+    });
 });
 
 test("closing learned by a call: it goes on in the next scene and says why", async (t) => {

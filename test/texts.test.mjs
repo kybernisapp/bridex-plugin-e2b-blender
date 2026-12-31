@@ -269,19 +269,60 @@ test("a scene with nothing to save: the last save is that of an earlier one, and
   assert.ok((await work(plugin)).includes(` EMPTY — its last save, from an earlier scene of this task: ${SAVE}. ${GO_ON}`));
 });
 
+/** A scene in the cloud that was saved before it stopped, 20 min ago; the next one opens on the Mac. */
+async function savedInCloud(t) {
+  const w = world(t);
+  const mac = await w.host();
+  mac.full = "no room";
+  const plugin = await w.plugin({ mac_hosts: [mac.config] });
+  await work(plugin);
+  await w.pass(1100); // idle
+  assert.equal(w.e2b.sandboxes.size, 0);
+  mac.full = null;
+  await w.pass(1200);
+  return { w, mac, plugin };
+}
+
+test("a save made in the cloud, then a scene on a Mac that is lost unsaved: whose save it is and how old", async (t) => {
+  const { mac, plugin } = await savedInCloud(t);
+  assert.ok((await work(plugin)).includes(` EMPTY — its scene was saved before it stopped: ${SAVE}. ${GO_ON}`)); // about the scene in the cloud
+  mac.shut(SCENE, "low memory");
+  // it was saved at 1080 s, the change came at 2300 s
+  assert.ok((await work(plugin)).includes(` EMPTY — its last save, from an earlier scene of this task, 20 min before the last change: ${SAVE}. What changed after it is lost. ${GO_ON}`));
+});
+
+test("a save made in the cloud, then a scene on a Mac with nothing to save", async (t) => {
+  const { mac, plugin } = await savedInCloud(t);
+  await plugin.call("blender_python", { code: "print(1)", background: true });
+  mac.shut(SCENE, "low memory");
+  assert.ok((await work(plugin)).includes(` EMPTY — its last save, from an earlier scene of this task: ${SAVE}. ${GO_ON}`));
+});
+
+test("a save without its time, kept by an earlier version: no age is made up", async (t) => {
+  const { w, mac, plugin } = await savedInCloud(t);
+  await work(plugin);
+  plugin.stop();
+  const state = w.state();
+  delete state[KEY].fileAt;
+  fs.writeFileSync(w.stateFile, JSON.stringify(state));
+  const after = await w.plugin({ mac_hosts: [mac.config] });
+  mac.shut(SCENE, "low memory");
+  assert.ok((await work(after)).includes(` EMPTY — its last save, from an earlier scene of this task, older than the last change: ${SAVE}. What changed after it is lost. ${GO_ON}`));
+});
+
 // -- Settings, Plugins, Check -----------------------------------------------
 
 test("the check names every Mac and stays green without them", async (t) => {
   const w = world(t);
-  const [ready, older, old, full, key, silent, off] = await Promise.all(["ready", "older", "old", "full", "key", "silent", "off"].map((id) => w.host(id)));
-  const macs = [ready, older, old, full, key, silent, off];
+  const [ready, older, old, full, key, silent, mute, off] = await Promise.all(["ready", "older", "old", "full", "key", "silent", "mute", "off"].map((id) => w.host(id)));
+  const macs = [ready, older, old, full, key, silent, mute, off];
   const configs = macs.map((m) => m.config);
   ready.load = { scenes: 2 };
   older.load = { scenes: 2, max_scenes: undefined }; // a host that does not tell its limit
   old.versions = { ...old.versions, blender: "5.2.2" };
   full.full = "all 6 scenes are open";
   key.token = "another";
-  silent.mode = "silent";
+  silent.mode = mute.mode = "silent"; // 3 s each: one after the other they would take 6
   off.close();
   const plugin = await w.plugin({ mac_hosts: configs });
   const t0 = performance.now();
@@ -296,6 +337,7 @@ test("the check names every Mac and stays green without them", async (t) => {
     "full: all 6 scenes are open",
     "key: refuses the key of this instance",
     "silent: no answer",
+    "mute: no answer",
     "off: no answer",
   ]);
   for (const { token, url } of configs) assert.ok(!message.includes(token) && !message.includes(url));

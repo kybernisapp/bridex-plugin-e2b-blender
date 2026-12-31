@@ -189,7 +189,6 @@ test("a Mac with room gets the scene and all its requests, E2B none", async (t) 
   assert.deepEqual(JSON.parse(mac.requests[1].body), {
     timeout: 1200,
     ...mac.versions,
-    metadata: { bridex_workspace: "team-a", bridex_agent: "modeler", bridex_task: "task-1" },
   });
   assert.deepEqual(JSON.parse(mac.requests.find((r) => r.path.endsWith("/timeout")).body), { timeout: 1200 });
   for (const r of mac.requests) {
@@ -559,7 +558,7 @@ test("createMac: only a Mac that did not answer is left alone, for 60 s", async 
   const { mac, asked } = macWith(() => now, { now: () => time });
   const asks = async () => {
     asked.length = 0;
-    const { scene, reasons } = await mac.start({}, 60);
+    const { scene, reasons } = await mac.start(60);
     assert.equal(scene, null);
     last = reasons;
     return asked.length;
@@ -591,7 +590,7 @@ test("createMac: opening a scene may take 40 s, not more", async (t) => {
       return Response.json({ ok: true, protocol: 1, accepting: true });
     },
   });
-  assert.deepEqual(await mac.start({}, 60), { scene: null, reasons: [{ id: "mac-1", reason: "no answer in 40 s", brief: "no answer" }] });
+  assert.deepEqual(await mac.start(60), { scene: null, reasons: [{ id: "mac-1", reason: "no answer in 40 s", brief: "no answer" }] });
   assert.deepEqual(limits, [3_000, 40_000]);
 });
 
@@ -607,4 +606,20 @@ test("createMac: a redirect is not followed", async (t) => {
   const mac = createMac({ hosts: [{ id: "mac-1", url: `http://127.0.0.1:${server.address().port}`, token: "key" }], versions: {} });
   await assert.rejects(mac.status({ id: SCENE, host: "mac-1" }), Unreachable);
   assert.deepEqual(seen, [`/scenes/${SCENE}`]);
+});
+
+test("an id from the agent stays one part of the address", async (t) => {
+  for (const [name, id] of [["another door of the scene", "../files?path=/work/secret"], ["a query", "bj-1?x=1"], ["more than one part", "bj-1/cancel"]])
+    await t.test(name, async (t) => {
+      const w = world(t);
+      const mac = await w.host();
+      const plugin = await w.plugin({ mac_hosts: [mac.config] });
+      await plugin.call("blender_python", { code: "print(1)" });
+      mac.scenes.get(SCENE).files.set("/work/secret", Buffer.from("not for a job"));
+      for (const cancel of [false, true]) {
+        const answer = await plugin.call("blender_job", { job_id: id, cancel });
+        assert.match(answer, /^error: sandbox /);
+        assert.equal(mac.lines.findLast((l) => l.includes("/api/")), `${cancel ? "POST" : "GET"} /scenes/${SCENE}/api/jobs/${encodeURIComponent(id)}${cancel ? "/cancel" : ""}`);
+      }
+    });
 });
