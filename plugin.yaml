@@ -36,7 +36,7 @@ config_schema:
     mac_hosts:
       type: array
       title: Own Macs
-      description: Macs that run the Blender host of this plugin (host/). A new scene opens on the first one with room, in the cloud when there is none. Empty — only the cloud
+      description: Macs that run the Blender host of this plugin (host/). A new scene opens on the first one with room, in the cloud when there is none. Empty — only the cloud. Before you clear the list, wait until Check shows no open scene on the Mac — they would end without a last save
       items:
         type: object
         required: [id, url, token]
@@ -58,7 +58,7 @@ config_schema:
       title: Longest scene life on an own Mac, seconds
       default: 14400
       minimum: 300
-      description: A scene on an own Mac is stopped after this even while busy, saved the same way. There a changed scene is also saved every 10 min, because a Mac can go away without a word
+      description: A scene on an own Mac is stopped after this even while busy, saved the same way. There a changed scene is also saved every 10 min, because a Mac can go away without a word — one over 200 MB only before it closes
     sync_s:
       type: integer
       title: Wait inline up to, seconds

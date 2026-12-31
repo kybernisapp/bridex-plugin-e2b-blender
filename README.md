@@ -14,7 +14,7 @@ the Mac has no room.
 |---|---|
 | `blender_python` | Python (bpy) in the live scene — inline `code`, or a `script` file from a skill, artifacts or the task's checkout with `argv` (its folder goes along, subfolders too; unchanged files are not sent again; the folder's modules are imported fresh on every run). Waits inline up to `sync_s` (150 s); longer work continues as a background job and wakes the agent. `background: true` runs a separate `blender -b` on a copy of the scene for known-long work (renders, bakes, exports). stdout, full traceback and elapsed seconds come back. |
 | `blender_job` | Status / cancel / list background jobs. |
-| `blender_preview` | Quick Cycles CPU render of the live scene into artifacts, returned as a picture: through the scene camera or from given `views` (front/back/left/right/top orthographic — one shared scale per call, reported in mm per px — three_quarter, and `custom` from `azimuth`/`elevation`/`lens`), framing everything or the named `objects`. `shading`: clay or silhouette; `game_px`: rendered at game size and enlarged with hard pixels. `reference`: the model against one orthographic view of a reference sheet, registered in world units (camera on the crop's exact world window, from `m_per_px` or `height_m` and the world `origin`) — a diff picture plus IoU, height, centre offset, width by band and landmark offsets in cm. |
+| `blender_preview` | Quick Cycles render of the live scene into artifacts, returned as a picture: through the scene camera or from given `views` (front/back/left/right/top orthographic — one shared scale per call, reported in mm per px — three_quarter, and `custom` from `azimuth`/`elevation`/`lens`), framing everything or the named `objects`. `shading`: clay or silhouette; `game_px`: rendered at game size and enlarged with hard pixels. `reference`: the model against one orthographic view of a reference sheet, registered in world units (camera on the crop's exact world window, from `m_per_px` or `height_m` and the world `origin`) — a diff picture plus IoU, height, centre offset, width by band and landmark offsets in cm. |
 | `blender_push` | Workspace files (artifacts, skill files, the task's checkout) into the sandbox. |
 | `blender_pull` | Sandbox files/folders into the task's artifacts, with provenance: a folder's contents land in `to` (subfolders kept), up to 500 files, more is reported. |
 | `blender_tool` | Any tool of the upstream MCP for Blender server (scene info, bpy API lookup, Poly Haven, Sketchfab, …). |
@@ -71,9 +71,14 @@ script asks for the CPU. One render of 19 frames took 1370 s in the cloud and 45
 80 s on an M5 Pro. The first answer of a scene tells the agent where it is.
 
 A Mac can go away without a word, so a changed scene is saved to artifacts every
-10 min there. After a minute of silence it is given up, and the next call opens a
-new scene and names the last save. Leave `mac_hosts` empty and nothing of this
-section applies.
+10 min there. A scene whose file is over 200 MB is saved only before it closes: when its
+Mac vanishes, everything since the last smaller save is lost. After a minute of silence a
+scene is given up, and the next call opens a new one and names the last save. Leave
+`mac_hosts` empty and nothing of this section applies.
+
+Before you clear `mac_hosts`, or take a Mac out of it, wait until no scene is open there
+(Settings → Plugins → Check says `0 of 6 scenes`). The plugin cannot reach the scenes of
+a Mac it does not know any more, so they end without a last save.
 
 ### The bundle
 
@@ -91,8 +96,10 @@ update with another Blender, scenes open in the cloud until the Mac has the new 
 ### The user and the firewall
 
 - **A user of its own.** Run the host as a hidden user without a password, a home
-  folder or admin rights (`_bxblender` below). It writes only to `scenes_dir` and the
-  log; the bundle and the settings belong to root, and it may only read them.
+  folder or admin rights (`_bxblender` below). It writes to `scenes_dir`, the log and,
+  per scene, two folders `bxblender-…` under `/var/folders`, where macOS keeps the caches
+  and temporary files of every user; they go with the scene. The bundle and the settings
+  belong to root, and it may only read them.
 - **The firewall.** The macOS sandbox closes the files of the Mac and its ports to a
   scene, but it cannot tell the home network from the internet. The packet filter has
   to do that, for this user. Rules for `pf`, loaded at every start of the Mac:
@@ -183,13 +190,14 @@ Every request carries `Authorization: Bearer <key>`.
 | Request | Answer |
 |---|---|
 | `GET /health` | `{ok, protocol, blender, mcp, scenes, max_scenes, jobs, cpu_renders, accepting, reason}`; `cpu_renders` should stay 0 |
-| `POST /scenes` `{timeout, protocol, blender, mcp, metadata}` | `{id, expires_at}`; 503 `{reason}`: no room; 409 `{reason}`: other versions |
+| `POST /scenes` `{timeout, protocol, blender, mcp}` | `{id, expires_at}`; 503 `{reason}`: no room; 409 `{reason}`: other versions |
 | `GET /scenes/<id>` | `{id, status, reason, expires_at}`; status `closing`: save it now |
 | `POST /scenes/<id>/timeout` `{timeout}` | the same; the scene lives that many seconds from now |
 | `DELETE /scenes/<id>` | `{ok}`, when its processes and folder are gone |
 | `* /scenes/<id>/api/…`, `/scenes/<id>/mcp` | the scene's job and file API, and its MCP server |
 
-A closed scene answers 410 `{reason}` for a day, an unknown one 404.
+A closed scene answers 410 `{reason}` for a day, an unknown one 404. When the Blender of a
+scene crashes, the host closes the scene within seconds with the reason `Blender stopped`.
 
 ### What is different in a scene on a Mac
 

@@ -78,6 +78,7 @@ cp "$root/host/bx_gpu.py" "$new/startup/"
 cp "$root"/host/{bxhost,limits,scene}.py "$new/host/"
 clang -dynamiclib -arch arm64 -mmacosx-version-min=13.0 -O2 -Wall -Wextra -Werror -lobjc \
     -install_name bxwork.dylib -o "$new/bxwork.dylib" "$root/host/bxwork.c"
+# the protocol number is also in index.mjs (createMac): change both together
 printf '{"protocol":1,"blender":"%s","mcp":"%s"}\n' "$blender" "$mcp" > "$new/versions.json"
 
 # --- signatures: without a hardened runtime, which would drop DYLD_INSERT_LIBRARIES.
