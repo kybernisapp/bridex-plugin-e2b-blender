@@ -292,6 +292,22 @@ test("a job the old copy has just started is known to blender_job and blender_st
     });
 });
 
+test("a job the old copy has just started keeps its scene from being given back", async (t) => {
+  const { mac, old, start, hold, seen } = await setUp(t);
+  await work(old);
+  const go = hold("/spawn");
+  const working = old.call("blender_python", { code: "# long", background: true });
+  await until("the call", () => seen.length);
+  old.stop();
+  const next = await start();
+  go();
+  await working;
+  mac.closing.set(SCENE, "low memory");
+  // before the first poll of the new copy
+  assert.match(await work(next), /^error: this scene is being closed by its host: low memory/);
+  assert.equal(mac.count(`DELETE /scenes/${SCENE}`), 0);
+});
+
 test("a job whose scene this copy does not know ends once, with a word to the agent", async (t) => {
   const { w, start, old } = await setUp(t);
   old.stop();
@@ -360,6 +376,25 @@ test("a save that arrives when its scene has ended is known after a restart, too
   await until("the file", () => w.logs.some((l) => l.includes("scene saved to")));
   old.stop();
   assert.ok((await work(await start())).includes(SAVE));
+});
+
+test("a save that ends late in the old copy leaves ended.json to the new one", async (t) => {
+  const { w, mac, old, start, hold, seen } = await setUp(t);
+  await work(old);
+  await w.pass(590);
+  const go = hold("autosave.blend");
+  t.mock.timers.tick(10_000);
+  await until("the save", () => seen.length);
+  mac.shut(SCENE, "low memory");
+  t.mock.timers.tick(20_000);
+  await until("the end of the scene", () => !w.state()[KEY]);
+  old.stop();
+  const next = await start();
+  assert.match(await work(next), /NEW sandbox/); // told: the entry is used up
+  assert.equal(fs.readFileSync(endedFile(w), "utf8"), "{}");
+  go();
+  await until("the file", () => w.logs.some((l) => l.includes("scene saved to")));
+  assert.equal(fs.readFileSync(endedFile(w), "utf8"), "{}");
 });
 
 test("a file of ended scenes that is missing, damaged or strange stops nothing", async (t) => {

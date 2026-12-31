@@ -655,6 +655,15 @@ export default async function activate(ctx) {
   }
   const rootsOf = (ws) => [workspaceRoot(ws), artifactsRoot(ws)];
   const leadsOut = (p) => new Error(`not a file in this workspace: ${p} (a link on its path leads out of it, or nowhere)`);
+  /**
+   * The real path of a file or folder of the workspace, to look at or read right away: after every wait it is asked
+   * for again, a link may have taken its place. `named`: what the refusal calls it.
+   */
+  function realFile(ws, abs, named = path.basename(abs)) {
+    const real = realInside(abs, rootsOf(ws));
+    if (!real) throw leadsOut(named);
+    return real;
+  }
 
   /** The real path to write artifacts/<rel> to. `rel` can come from an agent or from a scene. */
   function artifactPath(ws, rel) {
@@ -683,7 +692,7 @@ export default async function activate(ctx) {
     const candidates = s.startsWith("artifacts/")
       ? [path.join(artRoot, s.slice("artifacts/".length))]
       : path.isAbsolute(s)
-        ? [s]
+        ? [path.resolve(s)] // link/.. by name, as Node's path has it: the kernel would leave the folder the link leads to
         : [
             path.join(ctx.paths.workspaceSkills(ws), s),
             path.join(wsRoot, "agents", String(call.agent), "skills", s),
@@ -692,20 +701,20 @@ export default async function activate(ctx) {
           ];
     const allowed = candidates.filter((c) => inside(c, wsRoot) || inside(c, artRoot));
     if (!allowed.length) throw new Error(`not a file in this workspace: ${s}`);
+    let refused = false;
     for (const abs of allowed) {
-      // before it is looked at: the answer must not tell what is there on the server
-      if (!realInside(abs, rootsOf(ws))) throw leadsOut(s);
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) return abs;
+      const real = realInside(abs, rootsOf(ws));
+      // not looked at, and the same answer whether it is there: that would tell what the server has
+      if (!real) refused = true;
+      else if (fs.existsSync(real) && fs.statSync(real).isFile()) return abs;
     }
+    if (refused) throw leadsOut(s);
     const shown = (c) => (inside(c, artRoot) ? `artifacts/${path.relative(artRoot, c)}` : path.relative(wsRoot, c));
     throw new Error(`file not found: ${s} (looked in ${allowed.map(shown).join(", ")})`);
   }
 
   async function push(box, abs, dest) {
-    // asked again: since the file was chosen, a slow upload before it gave time to put a link in its place
-    const real = realInside(abs, rootsOf(box.workspace));
-    if (!real) throw leadsOut(path.basename(abs));
-    const data = fs.readFileSync(real);
+    const data = fs.readFileSync(realFile(box.workspace, abs));
     await sbx(box, "PUT", `/files?path=${encodeURIComponent(dest)}`, data, true);
     return { dest, size: data.length };
   }
@@ -1151,6 +1160,8 @@ export default async function activate(ctx) {
       try {
         if (!args.code && !args.script) return text("error: pass code or script");
         const scriptAbs = args.script ? workspaceFile(call, args.script) : null;
+        // its folder goes along: refused before a sandbox starts for it
+        if (scriptAbs) realFile(call.workspace, path.dirname(scriptAbs), args.script);
         // a factory reset in the live scene unloads the sandbox's own add-on: the scene stops answering
         const source = (args.code ?? (scriptAbs ? fs.readFileSync(scriptAbs, "utf8") : "")).split("\n").filter((l) => !l.trim().startsWith("#"));
         if (!args.background && source.some((l) => /\bread_(factory_settings|homefile)\s*\(/.test(l)))
@@ -1161,10 +1172,11 @@ export default async function activate(ctx) {
         let remoteDir = null;
         let uploaded = "";
         if (scriptAbs) {
-          const dir = path.dirname(scriptAbs);
+          const folder = path.basename(path.dirname(scriptAbs));
+          const dir = realFile(call.workspace, path.dirname(scriptAbs), args.script);
           // named after the skill (<skill>/scripts/x.py → /work/scripts/<skill>), else the folder
           const skillRel = path.relative(ctx.paths.workspaceSkills(call.workspace), scriptAbs);
-          const label = !skillRel.startsWith("..") && !path.isAbsolute(skillRel) ? skillRel.split(path.sep)[0] : path.basename(dir);
+          const label = !skillRel.startsWith("..") && !path.isAbsolute(skillRel) ? skillRel.split(path.sep)[0] : folder;
           remoteDir = `/work/scripts/${label}`;
           // the whole script folder with its subfolders (data next to the script used to stay
           // behind); hidden files (.env), links and dependency folders never go; unchanged files go once
@@ -1186,7 +1198,7 @@ export default async function activate(ctx) {
           let same = 0;
           let skipped = 0;
           for (const f of files) {
-            const st = fs.statSync(f);
+            const st = fs.statSync(realFile(call.workspace, f));
             if (st.size > 20 * 1024 ** 2 || bytes + st.size > 80 * 1024 ** 2) {
               skipped++;
               continue;
@@ -1202,9 +1214,9 @@ export default async function activate(ctx) {
             box.sent[remote] = stamp;
             sent++;
           }
-          scriptPath = `${remoteDir}/${path.relative(dir, scriptAbs).split(path.sep).join("/")}`;
+          scriptPath = `${remoteDir}/${path.basename(scriptAbs)}`;
           uploaded =
-            `uploaded ${sent} file(s) from ${path.basename(dir)}/ to ${remoteDir}${same ? ` (${same} unchanged already there)` : ""}` +
+            `uploaded ${sent} file(s) from ${folder}/ to ${remoteDir}${same ? ` (${same} unchanged already there)` : ""}` +
             `${skipped ? `, ${skipped} skipped (over 20 MB each or 80 MB in all)` : ""}${files.length >= 400 ? " — the folder has over 400 files, the rest stayed behind" : ""}\n`;
         }
         // a background job works on its own copy: only live work changes what an autosave would keep
@@ -1360,14 +1372,14 @@ export default async function activate(ctx) {
   /** A sheet or mask in the workspace, found before anything renders: a wrong path costs no sandbox time. */
   function refFile(call, p) {
     const abs = workspaceFile(call, p);
-    const size = fs.statSync(abs).size;
+    const size = fs.statSync(realFile(call.workspace, abs, p)).size;
     if (size > 50 * 1024 ** 2) throw new Error(`${p} is ${Math.round(size / 1024 ** 2)} MB — give a smaller copy of the sheet (up to 50 MB)`);
     return abs;
   }
 
   /** A workspace file into the sandbox's hidden /work/.bridex/ref/, sent again only when it changed (size:mtime, like a script's folder). */
   async function sendRef(box, abs) {
-    const st = fs.statSync(abs);
+    const st = fs.statSync(realFile(box.workspace, abs));
     const remote = `/work/.bridex/ref/${crypto.createHash("sha1").update(abs).digest("hex").slice(0, 8)}-${path.basename(abs)}`;
     const stamp = `${st.size}:${Math.round(st.mtimeMs)}`;
     box.sent ??= {};

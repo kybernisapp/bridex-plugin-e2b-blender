@@ -134,13 +134,72 @@ test("a file swapped for a link after it was looked at is not read", async (t) =
   assert.deepEqual(sent(w), [["/work/scripts/kit/a.py", "print(1)"]]);
 });
 
+test("a link that leads out in one place does not hide the file in the next", async (t) => {
+  const { w, plugin, at, put, link } = await started(t);
+  link(at("server", "none"), at("workspaces", "team-a", "skills", "assets"));
+  link(at("server"), at("workspaces", "team-a", "agents", "modeler", "skills", "assets"));
+  assert.match(await plugin.call("blender_push", { paths: ["assets/tex.png"] }), NOT_OURS); // no place has it
+  put(at("workspaces", "team-a", "work", "task-1", "assets", "tex.png"), "texture");
+  assert.equal(await plugin.call("blender_push", { paths: ["assets/tex.png"] }), "assets/tex.png → /work/in/tex.png (7 B)");
+  assert.deepEqual(sent(w), [["/work/in/tex.png", "texture"]]);
+});
+
+test("the answer does not tell whether a file of the server exists", async (t) => {
+  const { w, plugin, at, put, link } = await started(t);
+  put(at("server", "kit", "data.txt"), "secret");
+  link(at("server", "kit"), w.artifact("link"));
+  link(at("server", "secret.txt"), w.artifact("is.txt"));
+  link(at("server", "none.txt"), w.artifact("not.txt"));
+  const ask = async (p) => {
+    const answers = [await plugin.call("blender_push", { paths: [p] }), await plugin.call("blender_python", { script: p }), await plugin.call("blender_preview", { reference: { image: p, height_m: 1 } })];
+    for (const a of answers) assert.match(a, /^error: (not a file in this workspace|file not found): /);
+    return answers.map((a) => a.replaceAll(path.basename(p), "<name>"));
+  };
+  // by name link/.. is the folder of the link, for the kernel it is the server's
+  for (const [there, missing] of [
+    [`${w.artifact("link")}/../secret.txt`, `${w.artifact("link")}/../none.txt`],
+    [`${w.artifact("link")}/data.txt`, `${w.artifact("link")}/none.txt`],
+    [w.artifact("is.txt"), w.artifact("not.txt")],
+  ])
+    assert.deepEqual(await ask(there), await ask(missing));
+  assert.deepEqual(sent(w), []);
+});
+
+test("link/.. in an absolute path is the folder of the link, as everywhere in the plugin", async (t) => {
+  const { w, plugin, at, put, link } = await started(t);
+  put(at("server", "kit", "data.txt"), "secret");
+  put(at("server", "run.py"), "print('secret')");
+  link(at("server", "kit"), w.artifact("mine/link"));
+  put(w.artifact("mine/run.py"), "print(1)");
+  const p = `${w.artifact("mine/link")}/../run.py`;
+  assert.match(await plugin.call("blender_python", { script: p }), /^uploaded 1 file\(s\) from mine\/ to \/work\/scripts\/mine\n/);
+  assert.match(await plugin.call("blender_push", { paths: [p] }), / \(8 B\)$/);
+  assert.deepEqual(sent(w), [["/work/scripts/mine/run.py", "print(1)"], ["/work/in/run.py", "print(1)"]]);
+});
+
+test("a file swapped for a link while others are sent: the same answer whether its target exists", async (t) => {
+  for (const target of ["secret.txt", "none.txt"])
+    await t.test(target, async (t) => {
+      const { w, plugin, at, put, link } = await started(t);
+      const swap = (file) => (fs.rmSync(file), link(at("server", target), file));
+      for (const n of ["a.py", "b.py"]) put(w.artifact(`kit/${n}`), "print(1)");
+      w.e2b.hold = (u) => u.search.endsWith("a.py") && swap(w.artifact("kit/b.py"));
+      const refused = (p) => `error: not a file in this workspace: ${p} (a link on its path leads out of it, or nowhere)`;
+      assert.equal(await plugin.call("blender_python", { script: "artifacts/kit/a.py" }), refused("b.py"));
+      put(w.artifact("sheet.png"), "sheet");
+      w.e2b.hold = (u) => u.pathname.endsWith("/timeout") && fs.existsSync(w.artifact("sheet.png")) && !fs.lstatSync(w.artifact("sheet.png")).isSymbolicLink() && swap(w.artifact("sheet.png"));
+      const answer = await plugin.call("blender_preview", { reference: { image: "artifacts/sheet.png", height_m: 1 } });
+      assert.equal(answer, `reference front: ${refused("sheet.png")}`);
+    });
+});
+
 test("a script in the workspace, reached through a folder outside: that folder does not go along", async (t) => {
   const { w, plugin, at, put, link } = await started(t);
   put(at("server", "kit", "data.txt"), "secret");
   link(put(w.artifact("run.py"), "print(1)"), at("server", "kit", "run.py"));
   link(at("server", "kit"), w.artifact("kit"));
-  assert.match(await plugin.call("blender_python", { script: "artifacts/kit/run.py" }), NOT_OURS);
-  assert.deepEqual(sent(w), []);
+  assert.match(await plugin.call("blender_python", { script: "artifacts/kit/run.py" }, "task-2"), NOT_OURS);
+  assert.deepEqual([sent(w), w.e2b.started], [[], 1]); // no sandbox for it either
 });
 
 test("links in the folder of a script stay behind", async (t) => {
