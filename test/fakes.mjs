@@ -239,7 +239,8 @@ export function world(t) {
   const soon = (ms) => (w.hurry && ms >= 1000 ? ms / 1000 : ms);
   t.mock.method(globalThis, "setTimeout", (f, ms, ...args) => later(f, soon(ms), ...args).unref());
   const limit = AbortSignal.timeout;
-  t.mock.method(AbortSignal, "timeout", (ms) => limit.call(AbortSignal, soon(ms)));
+  // the shortest limits belong to requests that a test may want answered: a local server needs a few ms
+  t.mock.method(AbortSignal, "timeout", (ms) => limit.call(AbortSignal, Math.min(ms, Math.max(50, soon(ms)))));
   t.mock.method(Template, "buildInBackground", async () => ({ templateId: "tpl", buildId: "build" }));
   t.mock.method(Template, "getBuildStatus", async () => ({ status: "building" }));
 

@@ -68,6 +68,23 @@ test("a changed scene is saved every 600 s, an unchanged one is not", async (t) 
   assert.deepEqual([saves(mac), file(w)], [2, "blend 2"]);
 });
 
+test("a change during a save is not in it: it is saved next time", async (t) => {
+  const { w, mac, scene, work } = await opened(t, { idle_s: 7200 });
+  await w.pass(590);
+  const slow = gate();
+  mac.hold = (req) => req.url.endsWith("autosave.blend") && slow.shut;
+  await tick(t, 10);
+  assert.equal(downloads(mac), 1);
+  await tick(t, 10);
+  scene.blend = "blend 2";
+  await work();
+  await tick(t, 10);
+  slow.open();
+  await until("the first save", () => w.state()[KEY].savedRel);
+  await w.pass(620);
+  assert.deepEqual([saves(mac), file(w)], [2, "blend 2"]);
+});
+
 test("background jobs do not make a scene worth saving", async (t) => {
   const { w, mac, plugin } = await opened(t, { idle_s: 7200 });
   await w.pass(620);
@@ -221,6 +238,20 @@ for (const [back, kept] of [[40, true], [59, true], [61, false]])
     assert.match(await work(), /^job bj-2/);
   });
 
+test("time in which the plugin itself stood still is no silence of the Mac", async (t) => {
+  const { w, mac, work } = await opened(t, { idle_s: 7200 });
+  mac.mode = "reset";
+  assert.equal(await work(), NO_ANSWER);
+  // the machine of the instance sleeps for an hour: the next answer comes after it
+  t.mock.timers.tick(3600_000);
+  await sleep(30);
+  assert.equal(w.state()[KEY]?.id, SCENE);
+  await w.pass(50);
+  assert.equal(w.state()[KEY]?.id, SCENE);
+  await w.pass(20);
+  assert.deepEqual(w.state(), {});
+});
+
 test("scenes on one Mac are counted one by one", async (t) => {
   const { w, mac, plugin } = await opened(t, { idle_s: 7200 });
   await plugin.call("blender_python", { code: "print(1)" }, "task-2");
@@ -250,16 +281,16 @@ test("a Mac that vanishes in the middle of a call does not hold it for long, nor
     ["blender_python", { code: "print(2)" }, "/exec", 165],
     ["blender_python", { code: "print(2)", background: true }, "/spawn", 165],
     ["blender_preview", { views: ["front"] }, "/screenshot", 195],
-    ["blender_tool", { name: "get_scene_info" }, "/mcp", 15],
+    ["blender_tool", { name: "get_scene_info" }, "/mcp", 195],
     ["blender_job", { job_id: "bj-1" }, "/jobs/bj-1", 15],
     ["blender_pull", { paths: ["/work/in"] }, "/ls?path=%2Fwork%2Fin", 15],
     ["blender_pull", { paths: ["/work/a.png"] }, "/files?path=%2Fwork%2Fa.png", 30],
-    ["blender_push", { paths: ["artifacts/a.bin"] }, "/files?path=%2Fwork%2Fin%2Fa.bin", 17],
+    ["blender_push", { paths: ["artifacts/a.bin"] }, "/files?path=%2Fwork%2Fin%2Fa.bin", 25],
   ])
     await t.test(`${name} at ${held}`, async (t) => {
       const { w, mac, plugin } = await opened(t);
       fs.mkdirSync(w.artifact(""), { recursive: true });
-      fs.writeFileSync(w.artifact("a.bin"), Buffer.alloc(1_000_000)); // 2 s at the slowest line
+      fs.writeFileSync(w.artifact("a.bin"), Buffer.alloc(1_000_000)); // 10 s at the slowest line
       w.hurry = true;
       const from = mac.requests.length;
       let gone = false;
@@ -269,6 +300,15 @@ test("a Mac that vanishes in the middle of a call does not hold it for long, nor
       assert.equal(asked.filter((l) => l.endsWith("/timeout")).length, /pull|job/.test(name) ? 0 : 1);
       assert.ok(w.logs.some((l) => l.startsWith("warn") && l.endsWith(`(no answer in ${limit} s)`)), w.logs.join("\n"));
     });
+});
+
+test("the first MCP call waits for a busy Blender: its Mac is not silent", async (t) => {
+  const { w, mac, plugin } = await opened(t);
+  w.hurry = true;
+  // the session starts with a question to Blender, which waits for the code that runs there
+  mac.hold = (req) => req.url.endsWith("/mcp") && sleep(39);
+  assert.equal(await plugin.call("blender_tool", { name: "get_scene_info" }), "ran get_scene_info");
+  assert.ok(!("unreachableSince" in w.state()[KEY]));
 });
 
 test("a preview whose Mac vanished does not wait for the camera to be put back", async (t) => {
@@ -295,6 +335,29 @@ test("an idle scene is not closed unsaved because its Mac was silent for a momen
   assert.deepEqual([broken, deletes(mac)], [1, 0]);
   await w.pass(20);
   assert.deepEqual([downloads(mac), deletes(mac), file(w)], [1, 1, "blend"]);
+});
+
+test("an idle scene is not closed before its last save is there", async (t) => {
+  for (const [name, spoil, mend] of [
+    ["code still runs", (s) => s.jobs.set("live", { id: "live", kind: "live", status: "running" }), (s) => s.finish("live")],
+    ["the save fails", (s) => (s.broken = "RuntimeError: no space left"), (s) => (s.broken = null)],
+  ])
+    await t.test(name, async (t) => {
+      const { w, mac, scene } = await opened(t, { idle_s: 300 });
+      spoil(scene);
+      await w.pass(200);
+      assert.deepEqual([saves(mac), deletes(mac)], [1, 0]);
+      mend(scene);
+      await w.pass(20);
+      assert.deepEqual([downloads(mac), deletes(mac), file(w)], [1, 1, "blend"]);
+    });
+  await t.test("not for ever", async (t) => {
+    const { w, mac, scene, work } = await opened(t, { idle_s: 300 });
+    scene.broken = "RuntimeError: no space left";
+    await w.pass(340);
+    assert.deepEqual([w.state(), deletes(mac)], [{}, 1]);
+    assert.match(await work(), /\(idle 300s\).*redo the setup/);
+  });
 });
 
 test("blender_stop does not throw away a scene it could not save because its Mac was silent", async (t) => {
@@ -384,6 +447,36 @@ test("closing while a file is on its way: the scene waits for it", async (t) => 
   assert.match(await pulling, /^pulled 1 file/);
   await until("the end", () => deletes(mac));
   assert.deepEqual([saves(mac), deletes(mac)], [1, 1]);
+});
+
+test("closing: a save that fails is tried once at every look", async (t) => {
+  const { w, mac, scene } = await opened(t);
+  scene.broken = "RuntimeError: no space left";
+  mac.closing.set(SCENE, "low memory");
+  await w.pass(40);
+  assert.deepEqual([saves(mac), deletes(mac)], [2, 0]);
+  scene.broken = null;
+  await w.pass(20);
+  assert.deepEqual([saves(mac), deletes(mac), file(w)], [3, 1, "blend"]);
+});
+
+test("closing during a preview: the views that are left would use up the time for the save", async (t) => {
+  const { w, mac, plugin } = await opened(t);
+  fs.mkdirSync(w.artifact(""), { recursive: true });
+  fs.writeFileSync(w.artifact("sheet.png"), "sheet");
+  const shot = gate();
+  mac.hold = (req) => req.url.endsWith("/screenshot") && shot.shut;
+  const looking = plugin.call("blender_preview", { views: ["front", "right", "top"], reference: { image: "artifacts/sheet.png", height_m: 1 } });
+  await until("the first picture", () => mac.lines.some((l) => l.endsWith("/screenshot")));
+  mac.closing.set(SCENE, "low memory");
+  await tick(t, 20);
+  shot.open();
+  const answer = await looking;
+  assert.match(answer, /^<image>\nfront: artifacts\//);
+  assert.match(answer, /^right, top, reference front: left out — this scene is being closed by its host: low memory$/m);
+  assert.equal(mac.lines.filter((l) => l.endsWith("/screenshot")).length, 1);
+  await until("the end", () => deletes(mac));
+  assert.equal(saves(mac), 1);
 });
 
 test("closing while live code runs: the save waits for it, a scene that is not saved is not deleted", async (t) => {
@@ -503,6 +596,42 @@ test("a state file that cannot be written does not bring the instance down", asy
   await work();
   await sleep(20);
   assert.deepEqual(failed, []);
+});
+
+test("every next call says why the scene on a Mac ended, and does not use the notice up", async (t) => {
+  const calls = [
+    ["blender_pull", { paths: ["/work/a.png"] }, "error: no sandbox for this task — nothing to pull"],
+    ["blender_job", {}, "no sandbox for this task (it starts on the first blender_* call)"],
+    ["blender_stop", {}, "no sandbox running for this task"],
+  ];
+  await t.test("on a Mac", async (t) => {
+    const { w, mac, plugin, work } = await opened(t);
+    await w.pass(620);
+    mac.shut(SCENE, "low memory");
+    await w.pass(20);
+    await w.pass(120);
+    for (const [name, args, old] of [...calls, ...calls])
+      assert.equal(await plugin.call(name, args), `${old}\n[The previous sandbox stopped 2 min ago (closed by its host: low memory). Its last save: ${SAVE}]`);
+    const answer = await work();
+    assert.match(answer, /^\[A NEW sandbox was started: .*\(closed by its host: low memory\)/);
+    // stopped by the agent itself: nothing to explain
+    await plugin.call("blender_stop");
+    for (const [name, args, old] of calls) assert.equal(await plugin.call(name, args), old);
+  });
+  await t.test("on a Mac, without a save", async (t) => {
+    const { w, mac, plugin } = await opened(t);
+    mac.shut(SCENE, "low memory");
+    await w.pass(20);
+    assert.match(await plugin.call("blender_job"), /\n\[The previous sandbox stopped \(closed by its host: low memory\)\. There is no save of it\]$/);
+  });
+  await t.test("in the cloud: the texts of 0.4.0", async (t) => {
+    const w = world(t);
+    const plugin = await w.plugin();
+    await plugin.call("blender_python", { code: "print(1)" });
+    await w.pass(1300);
+    assert.deepEqual(w.state(), {});
+    for (const [name, args, old] of calls) assert.equal(await plugin.call(name, args), old);
+  });
 });
 
 // -- jobs -------------------------------------------------------------------

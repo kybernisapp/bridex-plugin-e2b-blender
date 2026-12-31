@@ -142,6 +142,8 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
     return host;
   };
 
+  // the host's own answers about a scene; a 404 of something else says nothing about it
+  const isGone = (status, data) => status === 410 || (status === 404 && data?.error === "no such scene");
   const gone = ({ reason }) => new Gone(`this scene was closed by its host${reason ? `: ${reason}` : ""} — the next call opens a new one`, reason ?? null);
 
   const endpoint = (box, door) => {
@@ -185,7 +187,7 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
     const text = () => new TextDecoder().decode(body);
     if (!res.ok) {
       const data = parsed(text());
-      if (res.status === 410 || (res.status === 404 && data?.error === "no such scene")) throw gone(data ?? {});
+      if (isGone(res.status, data)) throw gone(data ?? {});
       // the key is refused, or a gateway answers for a host that is not there: the host itself says why in JSON
       if (res.status === 401 || (res.status >= 502 && !data)) throw unreachable(`HTTP ${res.status}`);
     }
@@ -198,7 +200,7 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
     const { status, data } = await ask(host, limitMs, method, `/scenes/${box.id}${rest}`, body).catch((e) => {
       throw unreachable(e.message);
     });
-    if (status === 404 || status === 410) throw gone(data);
+    if (isGone(status, data)) throw gone(data);
     if (status !== 200) throw unreachable(`HTTP ${status}`);
     if (method === "DELETE" ? !data.ok : data.id !== box.id) throw unreachable(NOT_THE_HOST);
     return { closing: data.status === "closing", reason: data.reason ?? null };

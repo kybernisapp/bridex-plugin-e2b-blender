@@ -532,6 +532,9 @@ test("createMac: touch, status and stop", async () => {
     [[410, { reason: "low memory" }], Gone, "low memory"],
     [[404, { error: "no such scene" }], Gone, null],
     [[401, { error: "unknown key" }], Unreachable],
+    // a 404 of something else says nothing about the scene
+    [[404, { error: "not found" }], Unreachable],
+    [[404, "<html>"], Unreachable],
     [[502, "<html>"], Unreachable],
     [new TypeError("fetch failed"), Unreachable],
     // something else answers there

@@ -60,10 +60,12 @@ const LOST = "the Mac running this scene does not answer";
 const SILENCE_MS = 15_000;
 // a file is read into memory there before its first byte comes
 const FILE_SILENCE_MS = 30_000;
-// a picture or an MCP tool: the host itself answers "504" after 180 s
+// a picture, or any MCP request: they wait until Blender is free, the first one of a session too (it asks
+// Blender for its add-on). The host itself answers "504" after 180 s
 const RENDER_SILENCE_MS = 195_000;
-// an upload shows no progress here: the slowest line it is given time for, in bytes per ms (80 MB: 3 min)
-const SLOWEST_UPLOAD = 500;
+// an upload shows no progress here: the slowest line it is given time for, in bytes per ms
+// (fetch itself gives up on an upload after 300 s, here and in the cloud)
+const SLOWEST_UPLOAD = 100;
 // true for the scene Blender starts with. A save of it would replace the good one of the task's last scene
 const STARTUP_PY = `_c = bpy.data.objects.get('Cube')
 startup = (sorted(bpy.data.objects.keys()) == ['Camera', 'Cube', 'Light'] and len(bpy.data.meshes) == 1
@@ -316,8 +318,12 @@ export default async function activate(ctx) {
     } catch (e) {
       if (onMac(box) && e instanceof Gone) forget(keyOf(box), box, box.closing ?? (e.reason ? closedBy(e.reason) : "gone"));
       if (e instanceof Unreachable) {
-        box.unreachableSince ??= Date.now();
-        if (Date.now() - box.unreachableSince >= LOST_MS) forget(keyOf(box), box, LOST);
+        const now = Date.now();
+        // the watcher asks every WATCH_MS: after a longer gap it was the plugin that stood still (its machine
+        // slept), and the Mac may have answered all the time
+        if (!box.unreachableSince || now - box.missedAt > 2 * WATCH_MS) box.unreachableSince = now;
+        box.missedAt = now;
+        if (now - box.unreachableSince >= LOST_MS) forget(keyOf(box), box, LOST);
         else persist();
       }
       throw e;
@@ -387,7 +393,17 @@ export default async function activate(ctx) {
     persist();
     // the poller ends its jobs: with this reason on a Mac, where there are more of them than on E2B
     if (onMac(box)) for (const p of pending.values()) if (p.boxId === box.id) p.lost = reason;
-    if (reason !== "blender_stop") ended.set(key, { reason, at: Date.now(), saved: saved ?? box.savedRel ?? null, boxId: box.id });
+    if (reason !== "blender_stop") ended.set(key, { reason, at: Date.now(), saved: saved ?? box.savedRel ?? null, boxId: box.id, mac: onMac(box) });
+  }
+  const stopped = ({ at, reason }) => {
+    const mins = Math.round((Date.now() - at) / 60_000);
+    return `stopped${mins >= 1 ? ` ${mins} min ago` : ""} (${reason})`;
+  };
+  /** For a call that needs a scene and opens none. The notice of the next scene stays: that one is new and empty. */
+  function whyNone(call) {
+    const prev = ended.get(keyOf(call));
+    if (!prev?.mac) return "";
+    return `\n[The previous sandbox ${stopped(prev)}. ${prev.saved ? `Its last save: ${prev.saved}` : "There is no save of it"}]`;
   }
 
   /** Restart the sandbox's own stop timer: E2B or the Mac stops it idle_s from now. */
@@ -418,12 +434,15 @@ export default async function activate(ctx) {
     void giveBack(box).catch((e) => log.warn(`close ${box.id}: ${e.message}`));
   }
 
-  /**
-   * One attempt to save the scene and close it; the watcher makes the next one, until the host closes it
-   * itself. The watcher and several calls may be here at the same time: autosave() saves once for all of
-   * them, and the first one to go on forgets the scene, so there is one DELETE.
-   */
-  async function giveBack(box) {
+  /** attempts under way: box id → promise. The watcher and several calls learn of the closing at the same time */
+  const givingBack = new Map();
+  function giveBack(box) {
+    if (!givingBack.has(box.id)) givingBack.set(box.id, saveAndClose(box).finally(() => givingBack.delete(box.id)));
+    return givingBack.get(box.id);
+  }
+
+  /** One attempt; the watcher makes the next one, until the host closes the scene itself. */
+  async function saveAndClose(box) {
     // the last touch of that call comes back here
     if (!isOpen(box) || inUse(box, true)) return;
     await autosave(box, { final: true });
@@ -489,10 +508,9 @@ export default async function activate(ctx) {
       ended.delete(key);
       // still the last save of the task, until this scene has its own
       if (onMac(box) && prev.saved) box.savedRel = prev.saved;
-      const mins = Math.round((Date.now() - prev.at) / 60_000);
       notices.set(
         key,
-        `[A NEW sandbox was started: the previous one stopped${mins >= 1 ? ` ${mins} min ago` : ""} (${prev.reason}). The scene and /work are EMPTY` +
+        `[A NEW sandbox was started: the previous one ${stopped(prev)}. The scene and /work are EMPTY` +
           (prev.saved
             ? ` — its scene was saved before it stopped: ${prev.saved}. To go on from it, blender_push it and append its objects into the live scene (bpy.data.libraries.load), or run background jobs with scene="/work/in/autosave.blend"; files of /work were not saved — push again what you need.]`
             : ` — redo the setup and push the files again before going on.]`),
@@ -800,8 +818,11 @@ export default async function activate(ctx) {
       // save the scene while the sandbox is still up, then stop it
       const seen = box.lastUse;
       const saved = await autosave(box, { final: true });
-      // a call that came in meanwhile keeps the sandbox going; a Mac that just went silent is asked again
-      if (box.lastUse !== seen || boxes[key] !== box || box.unreachableSince) return;
+      // a call that came in meanwhile keeps the sandbox going
+      if (box.lastUse !== seen || boxes[key] !== box) return;
+      // the save failed or waits for running code: the next looks try again while there is time (it gave the
+      // scene 3 min more)
+      if (onMac(box) && !isSaved(box)) return;
       forget(key, box, `idle ${idleS}s`, saved);
       await placeOf(box).stop(box).catch(() => {});
     } else if (Date.now() - box.lastUse > idleS * 1000 + 15_000) {
@@ -850,8 +871,7 @@ export default async function activate(ctx) {
       },
       body: JSON.stringify(body),
     };
-    const silenceMs = body.method === "tools/call" ? RENDER_SILENCE_MS : SILENCE_MS;
-    const res = await reach(box, () => placeOf(box).send(box, "mcp", "", init, silenceMs));
+    const res = await reach(box, () => placeOf(box).send(box, "mcp", "", init, RENDER_SILENCE_MS));
     const text = await res.text();
     if (!res.ok && res.status !== 202) throw new Error(`MCP HTTP ${res.status}: ${text.slice(0, 200)}`);
     const sid = res.headers.get("mcp-session-id");
@@ -1051,7 +1071,7 @@ export default async function activate(ctx) {
     async handler(args, call) {
       try {
         const box = boxes[keyOf(call)];
-        if (!box) return text("no sandbox for this task (it starts on the first blender_* call)");
+        if (!box) return text(`no sandbox for this task (it starts on the first blender_* call)${whyNone(call)}`);
         if (!args.job_id) {
           // the plugin's own short calls (preview cameras and comparisons, the autosave) are not the agent's jobs
           const all = (await sbx(box, "GET", "/jobs")).filter((j) => !/^(preview (camera|pixels|compare)|autosave)/.test(String(j.label ?? "")));
@@ -1305,7 +1325,13 @@ export default async function activate(ctx) {
         const lines = [];
         const scales = [];
         let busy = false;
-        for (const view of views) {
+        let left = [];
+        for (const [i, view] of views.entries()) {
+          // its host waits 2 min, and the scene cannot be saved before this call ends
+          if (box.closing) {
+            left = views.slice(i);
+            break;
+          }
           let set;
           let r;
           try {
@@ -1358,7 +1384,8 @@ export default async function activate(ctx) {
           const m = Math.max(...scales.map((s) => s.m));
           lines.push(scales.length > 1 ? `${scales.map((s) => s.view).join(", ")}: one scale, ${unit} = ${mm(m)} — sizes compare directly across them` : `${scales[0].view}: ${unit} = ${mm(m)}`);
         }
-        if (ref && busy) lines.push(`reference ${ref.view}: not compared — the live scene is busy`);
+        if (ref && box.closing) left.push(`reference ${ref.view}`);
+        else if (ref && busy) lines.push(`reference ${ref.view}: not compared — the live scene is busy`);
         else if (ref) {
           // a failure here costs the comparison, not the views already rendered
           const c = await compare(box, call, ref, refFiles, names, maxSize).catch((e) => ({ lines: [`reference ${ref.view}: error: ${e.message}`] }));
@@ -1366,6 +1393,7 @@ export default async function activate(ctx) {
           if (pic) content.push(pic);
           lines.push(...c.lines);
         }
+        if (left.length) lines.push(`${left.join(", ")}: left out — this scene is being ${box.closing}`);
         box.lastUse = Date.now();
         persist();
         return { content: [...content, { type: "text", text: lines.join("\n") }] };
@@ -1408,7 +1436,7 @@ export default async function activate(ctx) {
     async handler(args, call) {
       try {
         const box = boxes[keyOf(call)];
-        if (!box) return text("error: no sandbox for this task — nothing to pull");
+        if (!box) return text(`error: no sandbox for this task — nothing to pull${whyNone(call)}`);
         using.set(call, { box, live: false });
         const dest = args.to ? String(args.to).replace(/^artifacts\//, "").replace(/\/+$/, "") : `blender/${call.taskId ?? "chat"}`;
         const plan = [];
@@ -1507,7 +1535,7 @@ export default async function activate(ctx) {
     async handler(args, call) {
       const key = keyOf(call);
       const box = boxes[key];
-      if (!box) return text("no sandbox running for this task");
+      if (!box) return text(`no sandbox running for this task${whyNone(call)}`);
       using.set(call, { box, live: true });
       let saved = "";
       try {
