@@ -252,6 +252,26 @@ for f in libraries.list libraries.data functions.list functions.data; do echo $f
             launcher.warm_up()
         self.assertEqual(self.left(), [])
 
+    def test_a_folder_too_deep_to_measure(self):
+        """du leaves out what has a path over PATH_MAX, so the size of such a folder is unknown."""
+        launcher = self.launcher(self.FILLS)
+        deep = self.scenes / "mac-test-deep"
+        deep.mkdir(parents=True)
+        self.addCleanup(scene.remove, deep)
+        self.assertLess(launcher.disk_gb(deep.name), 0.001)  # folders that are not there are no error
+        back = os.open(".", os.O_RDONLY)
+        try:
+            os.chdir(deep)
+            for _ in range(12):  # one step at a time: the whole path is too long for one call
+                os.mkdir("d" * 200)
+                os.chdir("d" * 200)
+            Path("big").write_bytes(os.urandom(1 << 20))
+        finally:
+            os.fchdir(back)
+            os.close(back)
+        with self.assertRaisesRegex(RuntimeError, "not measured"):
+            launcher.disk_gb(deep.name)
+
     def test_copying_counts_in_the_time_of_a_start(self):
         launcher = self.launcher(self.FILLS)
         launcher.warm_up()
@@ -311,6 +331,11 @@ class TwoScenes(SceneTest):
         self.assertFalse(self.b.run("out = os.path.exists(f'/tmp/{name}')", name=name))
         self.assertFalse(os.path.exists(f"/tmp/{name}"))
 
+    def test_cycles_states(self):
+        """The live Blender and its jobs keep the memory of Cycles low."""
+        self.assertEqual(self.a.run("out = os.environ.get('CYCLES_CONCURRENT_STATES_FACTOR')"), "0.5")
+        self.assertEqual(self.a.render("import os; print('RENDER', os.environ['CYCLES_CONCURRENT_STATES_FACTOR'])"), (0.5,))
+
     def test_shared_memory(self):
         # it would outlive the scene and reach the others
         self.assertEqual(self.a.run(
@@ -323,7 +348,7 @@ class TwoScenes(SceneTest):
         self.a.run("os.makedirs('/work/big/deep', exist_ok=True); out = open('/work/big/deep/x', 'wb').write(os.urandom(300 << 20))")
         self.assertAlmostEqual(self.a.launcher.disk_gb(self.a.id) - before, 0.315, delta=0.05)
         self.a.run("os.chmod('/work/big/deep', 0); out = 0")
-        with self.assertRaisesRegex(RuntimeError, "hides"):
+        with self.assertRaisesRegex(RuntimeError, "not measured"):
             self.a.launcher.disk_gb(self.a.id)
         self.a.run("import shutil; os.chmod('/work/big/deep', 0o700); shutil.rmtree('/work/big'); out = 0")
 

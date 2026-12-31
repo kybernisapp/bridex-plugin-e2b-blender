@@ -446,11 +446,11 @@ class Memory(HostTest):
         self.assertEqual((self.status(self.big), self.status(self.small)), ("up", "up"))
 
     def test_a_scene_that_is_too_big(self):
-        self.launcher.sizes[self.big] = 11.0
+        self.launcher.sizes[self.big] = 17.0
         self.probe.free = 15.0
         self.host.tick()
         self.assertEqual(self.status(self.big), "closing")
-        self.assertEqual(self.ask("GET", f"/scenes/{self.big}")[1]["reason"], "the scene took more than 10 GB")
+        self.assertEqual(self.ask("GET", f"/scenes/{self.big}")[1]["reason"], "the scene took more than 16 GB")
         self.now += 120
         self.host.tick()
         self.assertEqual(self.status(self.small), "up")  # an eviction for size does not go on to 20%

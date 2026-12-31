@@ -14,7 +14,7 @@ class Limits:
     min_free_open_pct: int = 20
     min_disk_gb: int = 50
     evict_disk_gb: int = 25  # free disk space that starts eviction, the largest folder first
-    scene_max_gb: float = 10
+    scene_max_gb: float = 16
     evict_below_pct: int = 10  # free memory that starts eviction
     evict_until_pct: int = 20  # and the level it goes on to
     evict_now_pct: int = 5  # below this there is no time to save

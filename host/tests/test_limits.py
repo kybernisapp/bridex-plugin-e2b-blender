@@ -65,16 +65,19 @@ class Evictions(unittest.TestCase):
         self.assertEqual(evictions({"a": 2, "b": 5}, {"b"}, 4, L), [("b", True)])
 
     def test_a_scene_over_the_cap_always_goes(self):
-        self.assertEqual(evictions({"a": 2, "b": 10.5}, set(), 80, L), [("b", False)])
-        self.assertEqual(evictions({"a": 2, "b": 10.5}, {"a"}, 80, L), [("b", False)])
-        self.assertEqual(evictions({"a": 11, "b": 12}, set(), 80, L), [("a", False), ("b", False)])
+        self.assertEqual(evictions({"a": 2, "b": 16.1}, set(), 80, L), [("b", False)])
+        self.assertEqual(evictions({"a": 2, "b": 16.1}, {"a"}, 80, L), [("b", False)])
+        self.assertEqual(evictions({"a": 17, "b": 18}, set(), 80, L), [("a", False), ("b", False)])
+
+    def test_a_scene_at_the_cap_stays(self):
+        self.assertEqual(evictions({"a": 2, "b": 16}, set(), 80, L), [])
 
     def test_a_scene_over_the_cap_is_not_asked_twice(self):
-        self.assertEqual(evictions({"a": 2, "b": 10.5}, {"b"}, 80, L), [])
-        self.assertEqual(evictions({"a": 2, "b": 10.5}, {"b"}, 4, L), [("b", True)])
+        self.assertEqual(evictions({"a": 2, "b": 16.1}, {"b"}, 80, L), [])
+        self.assertEqual(evictions({"a": 2, "b": 16.1}, {"b"}, 4, L), [("b", True)])
 
     def test_a_scene_over_the_cap_is_enough_for_low_memory(self):
-        self.assertEqual(evictions({"a": 2, "b": 10.5}, set(), 9, L), [("b", False)])
+        self.assertEqual(evictions({"a": 2, "b": 16.1}, set(), 9, L), [("b", False)])
 
     def test_goes_on_until_memory_is_back(self):
         self.assertEqual(evictions({"a": 2, "b": 5}, set(), 9, L), [("b", False)])

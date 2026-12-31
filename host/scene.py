@@ -387,8 +387,10 @@ class SeatbeltLauncher(Bundle):
         """Its clones count in full, the same for every scene."""
         done = subprocess.run(["/usr/bin/du", "-skx", str(self.scenes_dir / scene_id), *map(str, user_dirs(scene_id))],
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MEASURE_S)
-        if "Permission denied" in done.stderr:
-            raise RuntimeError(f"{scene_id} hides a part of its folder")
+        # du leaves out what it cannot read or reach: modes, a path over PATH_MAX. The host then
+        # counts the folder as the largest. Files that vanish while du runs are normal.
+        if errors := [e for e in done.stderr.splitlines() if not e.endswith(": No such file or directory")]:
+            raise RuntimeError(f"{scene_id}: folder not measured: {errors[-1].rpartition(': ')[2]}")
         return sum(int(line.split()[0]) for line in done.stdout.splitlines()) * 1024 / 1e9
 
     def cpu_renders(self) -> int:
@@ -484,6 +486,9 @@ class SeatbeltLauncher(Bundle):
             "BLENDER_BIN": self.blender, "BLENDER_USER_RESOURCES": scene / "home/blender",
             "BLENDER_SYSTEM_SCRIPTS": self.app,  # startup/bx_gpu.py
             "BLENDER_MCP_ADDON": self.app / "lib/blender_mcp/bundled/addon.py",
+            # Fewer paths at once for Cycles on the GPU, or a healthy job passes scene_max_gb. Measured
+            # with factor 1 and 0.5: 13.4 GB in 55 s and under 6 GB in 48 s; 10.8 GB, 47 s and 7.5 GB, 38 s.
+            "CYCLES_CONCURRENT_STATES_FACTOR": 0.5,
         }
 
     def _run(self, name: str, ours: list, what: str, ports: tuple[int, int, int], env: dict, *command) -> None:
