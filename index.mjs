@@ -3,7 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Template } from "e2b";
-import { blenderTemplate, templateName } from "./template/template.mjs";
+import { createCloud, createMac, Gone, readHosts } from "./backends.mjs";
+import { BLENDER, blenderTemplate, MCP_FOR_BLENDER, templateName } from "./template/template.mjs";
 
 /**
  * e2b-blender: Blender for Bridex agents in an E2B sandbox.
@@ -13,6 +14,11 @@ import { blenderTemplate, templateName } from "./template/template.mjs";
  * extended on every call and while background jobs run, stopped by
  * blender_stop, after idle_s without calls, or at max_life_s. E2B's own timer
  * backs this up: a sandbox dies on its timeout even if the instance is down.
+ *
+ * With mac_hosts set a scene opens on an own Mac first (host/ in this repo: the
+ * same API and MCP server, rendering on the GPU) and in the cloud when no Mac
+ * takes it. It stays where it opened. The two places are in backends.mjs; only
+ * the opening, the longest life and the spend know which one it is.
  *
  * The template is built by the plugin in the E2B account of the instance's
  * own key (a template belongs to one E2B team): on activation it checks for
@@ -55,6 +61,8 @@ export default async function activate(ctx) {
   // 20 min: a strong model thinks 10–15 min between calls, and at 5 the live scene died between steps
   const idleS = Number(cfg.idle_s) > 0 ? Number(cfg.idle_s) : 1200;
   const maxLifeS = Number(cfg.max_life_s) > 0 ? Number(cfg.max_life_s) : 3600;
+  // nobody bills the time on an own Mac, and E2B Hobby's limit of 1 h does not exist there
+  const macMaxLifeS = Number(cfg.mac_max_life_s) > 0 ? Number(cfg.mac_max_life_s) : 14400;
   const syncS = Math.min(170, Number(cfg.sync_s) > 0 ? Number(cfg.sync_s) : 150);
   const pricePerHour = Number(cfg.price_per_hour_usd ?? 0.33) || 0;
   if (!apiKey) {
@@ -117,6 +125,17 @@ export default async function activate(ctx) {
     }
     return text ? JSON.parse(text) : {};
   };
+
+  // -- where scenes live: E2B and own Macs -----------------------------------
+
+  const cloud = createCloud({ e2b, template });
+  const mac = createMac({
+    hosts: readHosts(cfg.mac_hosts, resolve, (m) => log.warn(m)),
+    versions: { protocol: 1, blender: BLENDER, mcp: MCP_FOR_BLENDER },
+  });
+  const onMac = (box) => box.place === "mac"; // boxes kept by versions before 0.5 have no place: the cloud
+  const placeOf = (box) => (onMac(box) ? mac : cloud);
+  const maxLifeOf = (box) => (onMac(box) ? macMaxLifeS : maxLifeS);
 
   // -- the template in this account ------------------------------------------
 
@@ -254,12 +273,12 @@ export default async function activate(ctx) {
   void ensureTemplate({ verify: true });
 
   const keyOf = (call) => `${call.workspace}:${call.taskId ?? call.sessionKey ?? call.agent}`;
-  const hostOf = (box, port) => `https://${port}-${box.id}.${box.domain || "e2b.app"}`;
 
   async function sbx(box, method, p, body, raw) {
-    const res = await fetch(`${hostOf(box, 8001)}${p}`, {
+    const { url, headers } = placeOf(box).endpoint(box, "api");
+    const res = await fetch(`${url}${p}`, {
       method,
-      headers: { "e2b-traffic-access-token": box.traffic, ...(raw ? {} : { "content-type": "application/json" }) },
+      headers: { ...headers, ...(raw ? {} : { "content-type": "application/json" }) },
       ...(body !== undefined ? { body: raw ? body : JSON.stringify(body) } : {}),
       ...(raw ? { duplex: "half" } : {}),
     });
@@ -284,9 +303,9 @@ export default async function activate(ctx) {
       ctx.usage.record({
         workspace: box.workspace,
         agent: box.agent,
-        kind: "e2b:blender",
+        kind: onMac(box) ? "mac:blender" : "e2b:blender",
         model: template,
-        costUsd: (seconds / 3600) * pricePerHour,
+        costUsd: onMac(box) ? 0 : (seconds / 3600) * pricePerHour,
         units: seconds,
         unit: "s",
         taskId: box.taskId ?? null,
@@ -303,22 +322,26 @@ export default async function activate(ctx) {
   const ended = new Map();
   const notices = new Map();
 
-  function forget(key, reason, saved = null) {
-    const box = boxes[key];
-    if (!box) return;
+  // the box too, not the key alone: while one caller waits for the answer that this scene is gone,
+  // another may have opened the task's next one
+  function forget(key, box, reason, saved = null) {
+    if (boxes[key] !== box) return;
     recordSpend(box, reason);
     delete boxes[key];
     persist();
     if (reason !== "blender_stop") ended.set(key, { reason, at: Date.now(), saved });
   }
 
-  /** Restart the sandbox's own stop timer: E2B stops it idle_s from now. */
+  /** Restart the sandbox's own stop timer: E2B or the Mac stops it idle_s from now. */
   async function touch(box) {
-    await e2b("POST", `/sandboxes/${box.id}/timeout`, { timeout: idleS });
+    await placeOf(box).touch(box, idleS);
     box.lastUse = Date.now();
     box.expiresAt = Date.now() + idleS * 1000;
     persist();
   }
+
+  /** openings under way: key → the promise of its box. Two first calls at once opened two sandboxes, and one was lost */
+  const opening = new Map();
 
   async function boxFor(call) {
     const key = keyOf(call);
@@ -328,34 +351,26 @@ export default async function activate(ctx) {
         await touch(have);
         return have;
       } catch (e) {
-        if (e.status !== 404) throw e;
-        forget(key, "gone");
+        if (!(e instanceof Gone)) throw e;
+        forget(key, have, "gone");
+        // another call of the task was faster
+        if (boxes[key]) return boxes[key];
       }
     }
-    const why = templateNotReady();
-    if (why) throw new Error(why);
+    if (!opening.has(key)) opening.set(key, openBox(key, call).finally(() => opening.delete(key)));
+    return opening.get(key);
+  }
+
+  async function openBox(key, call) {
     const t0 = Date.now();
-    const s = await e2b("POST", "/sandboxes", {
-      templateID: template,
-      timeout: idleS,
-      secure: true,
-      network: { allow_public_traffic: false },
-      metadata: { bridex_workspace: call.workspace, bridex_agent: call.agent, bridex_task: String(call.taskId ?? "") },
-    }).catch(async (e) => {
-      // the template has no finished build (taken for ready before 0.2.8, or its build removed in the account):
-      // looked at again — built anew when it has none — and the agent told what is going on, not the raw 404
-      if (!custom && e.status === 404 && /tag '[^']+' does not exist/.test(e.message)) {
-        tpl = { status: "checking", name: template, account };
-        saveTpl();
-        await ensureTemplate({ retry: true });
-        throw new Error(templateNotReady() ?? e.message);
-      }
-      throw e;
-    });
+    const meta = { bridex_workspace: call.workspace, bridex_agent: call.agent, bridex_task: String(call.taskId ?? "") };
+    let place = await mac.start(meta, idleS);
+    if (!place) {
+      if (mac.lastReasons.length) log.info(`no Mac took the scene of @${call.agent}: ${mac.lastReasons.map((r) => `${r.id}: ${r.reason}`).join("; ")}`);
+      place = await startInCloud(meta);
+    }
     const box = {
-      id: s.sandboxID,
-      domain: s.domain || null,
-      traffic: s.trafficAccessToken,
+      ...place,
       workspace: call.workspace,
       agent: call.agent,
       taskId: call.taskId ?? null,
@@ -366,7 +381,7 @@ export default async function activate(ctx) {
     };
     boxes[key] = box;
     persist();
-    log.info(`sandbox ${box.id} started for @${call.agent} in ${Date.now() - t0} ms`);
+    log.info(`sandbox ${box.id} started for @${call.agent} in ${Date.now() - t0} ms${onMac(box) ? ` on ${box.host}` : ""}`);
     const prev = ended.get(key);
     if (prev) {
       ended.delete(key);
@@ -380,6 +395,24 @@ export default async function activate(ctx) {
       );
     }
     return box;
+  }
+
+  async function startInCloud(meta) {
+    const why = templateNotReady();
+    if (why) throw new Error(why);
+    try {
+      return await cloud.start(meta, idleS);
+    } catch (e) {
+      // the template has no finished build (taken for ready before 0.2.8, or its build removed in the account):
+      // looked at again — built anew when it has none — and the agent told what is going on, not the raw 404
+      if (!custom && e.status === 404 && /tag '[^']+' does not exist/.test(e.message)) {
+        tpl = { status: "checking", name: template, account };
+        saveTpl();
+        await ensureTemplate({ retry: true });
+        throw new Error(templateNotReady() ?? e.message);
+      }
+      throw e;
+    }
   }
 
   // -- files between artifacts and the sandbox ------------------------------
@@ -536,7 +569,7 @@ export default async function activate(ctx) {
     if (!box.built) return null;
     try {
       // room for the save and the download, whatever the timer had left
-      await e2b("POST", `/sandboxes/${box.id}/timeout`, { timeout: 180 });
+      await placeOf(box).touch(box, 180);
       const fp = "/work/.bridex/autosave.blend";
       const r = await sbx(box, "POST", "/exec", {
         code: `import bpy, os\nif len(bpy.data.objects):\n    os.makedirs('/work/.bridex', exist_ok=True)\n    bpy.ops.wm.save_as_mainfile(filepath=${JSON.stringify(fp)}, copy=True)\n    print('saved')\nelse:\n    print('empty')`,
@@ -558,17 +591,20 @@ export default async function activate(ctx) {
     for (const [key, box] of Object.entries(boxes)) {
       const busy = [...pending.values()].some((p) => p.boxId === box.id);
       const age = (Date.now() - box.createdAt) / 1000;
+      const lifeS = maxLifeOf(box);
       const expires = box.expiresAt ?? box.lastUse + idleS * 1000;
       try {
-        if (age * 1000 > maxLifeS * 1000 - SAVE_AHEAD_MS) {
+        if (age * 1000 > lifeS * 1000 - SAVE_AHEAD_MS) {
           // the longest life is a hard stop, a running render included — the scene is saved first
           if (!box.lifeSaved) {
             box.lifeSaved = (await autosave(box)) ?? "";
             persist();
           }
-          if (age > maxLifeS) {
-            await e2b("DELETE", `/sandboxes/${box.id}`).catch(() => {});
-            forget(key, `max life ${maxLifeS}s`, box.lifeSaved || null);
+          if (age > lifeS) {
+            // forgotten first: a Mac answers only when the processes are gone, and a call that comes
+            // in meanwhile must learn why its scene ended and where it is saved
+            forget(key, box, `max life ${lifeS}s`, box.lifeSaved || null);
+            await placeOf(box).stop(box).catch(() => {});
           }
         } else if (busy) {
           // a render must not be cut by the idle timer
@@ -579,18 +615,20 @@ export default async function activate(ctx) {
           const saved = await autosave(box);
           // a call that came in meanwhile keeps the sandbox going
           if (box.lastUse !== seen || !boxes[key]) continue;
-          await e2b("DELETE", `/sandboxes/${box.id}`).catch(() => {});
-          forget(key, `idle ${idleS}s`, saved);
+          forget(key, box, `idle ${idleS}s`, saved);
+          await placeOf(box).stop(box).catch(() => {});
         } else if (Date.now() - box.lastUse > idleS * 1000 + 15_000) {
-          // E2B's own timer should have stopped it; confirm and close the books
-          await e2b("GET", `/sandboxes/${box.id}`).then(
-            () => e2b("DELETE", `/sandboxes/${box.id}`),
-            () => undefined,
-          );
-          forget(key, `idle ${idleS}s`);
+          // its own timer should have stopped it; confirm and close the books
+          await placeOf(box)
+            .status(box)
+            .then(
+              () => placeOf(box).stop(box),
+              () => undefined,
+            );
+          forget(key, box, `idle ${idleS}s`);
         }
       } catch (e) {
-        if (e.status === 404) forget(key, "gone");
+        if (e instanceof Gone) forget(key, box, "gone");
         else log.warn(`watch ${box.id}: ${e.message}`);
       }
     }
@@ -616,10 +654,11 @@ export default async function activate(ctx) {
 
   const mcpSessions = new Map();
   async function mcpPost(box, body, session) {
-    const res = await fetch(`${hostOf(box, 8000)}/mcp`, {
+    const { url, headers } = placeOf(box).endpoint(box, "mcp");
+    const res = await fetch(url, {
       method: "POST",
       headers: {
-        "e2b-traffic-access-token": box.traffic,
+        ...headers,
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
         ...(session ? { "mcp-session-id": session } : {}),
@@ -670,11 +709,11 @@ export default async function activate(ctx) {
         if (box) {
           // idle time counts from the end of a call: a long live call or a pull no longer eats into it
           await touch(box).catch((e) => log.warn(`extend ${box.id}: ${e.message}`));
-          const left = maxLifeS - (Date.now() - box.createdAt) / 1000;
+          const left = maxLifeOf(box) - (Date.now() - box.createdAt) / 1000;
           if (left < 900 && r && Array.isArray(r.content))
             r.content.push({
               type: "text",
-              text: `[This sandbox stops in ${Math.max(1, Math.round(left / 60))} min — its longest life is ${Math.round(maxLifeS / 60)} min. Before that its scene is saved to artifacts/blender/${call.taskId ?? "chat"}/autosave.blend (unless code is running then); /work is not saved — blender_pull what you need now. Work that will not fit: blender_stop with save_blend, then go on in a new sandbox.]`,
+              text: `[This sandbox stops in ${Math.max(1, Math.round(left / 60))} min — its longest life is ${Math.round(maxLifeOf(box) / 60)} min. Before that its scene is saved to artifacts/blender/${call.taskId ?? "chat"}/autosave.blend (unless code is running then); /work is not saved — blender_pull what you need now. Work that will not fit: blender_stop with save_blend, then go on in a new sandbox.]`,
             });
         }
         return r;
@@ -1280,9 +1319,9 @@ export default async function activate(ctx) {
       } catch (e) {
         saved = `could not save the scene: ${e.message}\n`;
       }
-      await e2b("DELETE", `/sandboxes/${box.id}`).catch(() => {});
+      await placeOf(box).stop(box).catch(() => {});
       const mins = Math.round((Date.now() - box.createdAt) / 6000) / 10;
-      forget(key, "blender_stop");
+      forget(key, box, "blender_stop");
       // the agent stopped it itself: a wake saying its jobs FAILED would only start a duplicate run,
       // and one saying a job finished points at files that went with the sandbox
       for (const [tid, p] of [...pending]) if (p.boxId === box.id) settle(tid, p, null, "sandbox stopped by blender_stop", { wake: false });

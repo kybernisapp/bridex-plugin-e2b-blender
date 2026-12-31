@@ -33,6 +33,32 @@ config_schema:
       default: 3600
       minimum: 300
       description: A sandbox is stopped after this even while busy (E2B Hobby allows 1 h, Pro 24 h)
+    mac_hosts:
+      type: array
+      title: Own Macs
+      description: Macs that run the Blender host of this plugin (host/). A new scene opens on the first one with room, in the cloud when there is none. Empty — only the cloud
+      items:
+        type: object
+        required: [id, url, token]
+        properties:
+          id:
+            type: string
+            title: Name
+            description: Any short name, different for every Mac — logs and saved scenes use it, so keep it
+          url:
+            type: string
+            title: Address
+            placeholder: http://192.0.2.10:8790
+          token:
+            type: string
+            title: Key of this instance
+            secret: true
+    mac_max_life_s:
+      type: integer
+      title: Longest scene life on an own Mac, seconds
+      default: 14400
+      minimum: 300
+      description: Takes the place of the longest sandbox life there
     sync_s:
       type: integer
       title: Wait inline up to, seconds
