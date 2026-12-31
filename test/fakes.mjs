@@ -20,6 +20,9 @@ export const START = Date.UTC(2026, 0, 1);
 
 const json = (status, body) => ({ status, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
+// what template/bridex_api.py answers; anything else is its 404, and must not look like a job here
+const API = /^(GET \/(health|jobs|jobs\/[^/]+|files|ls)|PUT \/files|POST \/(exec|spawn|screenshot|jobs\/[^/]+\/cancel))$/;
+
 /** One scene behind the API of template/bridex_api.py and the MCP server, the same in both places. */
 class FakeScene {
   files = new Map();
@@ -30,19 +33,23 @@ class FakeScene {
   blendMB = 1;
   empty = false; // nothing but what Blender starts with
   broken = null; // the error of a save
+  listing = null; // what /ls answers instead of the truth: code in a scene can take its API over
 
   api(method, target, body) {
     const u = new URL(target, "http://scene");
     const file = u.searchParams.get("path");
+    if (!API.test(`${method} ${u.pathname}`)) return json(404, { error: "not found" });
+    if (u.pathname === "/health") return json(200, { ok: true });
     if (u.pathname === "/files" && method === "PUT") {
       this.files.set(file, body);
       return json(200, { ok: true, path: file, size: body.length });
     }
     if (u.pathname === "/files") return this.files.has(file) ? { status: 200, headers: {}, body: this.files.get(file) } : json(404, { error: `no such file: ${file}` });
-    if (u.pathname === "/ls") return json(200, { items: [...this.files.keys()].filter((f) => f.startsWith(`${file}/`)).map((f) => ({ path: f })), truncated: false });
+    if (u.pathname === "/ls") return json(200, { items: (this.listing ?? [...this.files.keys()].filter((f) => f.startsWith(`${file}/`))).map((f) => ({ path: f })), truncated: false });
     if (u.pathname === "/jobs") return json(200, [...this.jobs.values()]);
     if (u.pathname.startsWith("/jobs/")) {
       const job = this.jobs.get(u.pathname.split("/")[2]);
+      if (job && u.pathname.endsWith("/cancel")) job.status = "cancelled";
       return job ? json(200, job) : json(404, { error: "unknown job" });
     }
     const args = JSON.parse(body);
@@ -83,7 +90,8 @@ class FakeScene {
     const msg = JSON.parse(body);
     if (msg.method === "initialize") return { ...json(200, { jsonrpc: "2.0", id: msg.id, result: {} }), headers: { "mcp-session-id": "session-1" } };
     if (msg.id === undefined) return { status: 202, headers: {}, body: "" };
-    const answer = { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: `ran ${msg.params.name}` }] } };
+    const content = msg.params.name === "look" ? { type: "image", data: Buffer.from("png").toString("base64") } : { type: "text", text: `ran ${msg.params.name}` };
+    const answer = { jsonrpc: "2.0", id: msg.id, result: { content: [content] } };
     return { status: 200, headers: { "content-type": "text/event-stream" }, body: `event: message\ndata: ${JSON.stringify(answer)}\n\n` };
   }
 }
@@ -94,6 +102,7 @@ export class FakeE2B {
   sandboxes = new Map();
   started = 0;
   built = true; // the template is in the account
+  hold = null; // (url) => a promise that the answer waits for; what was asked is done at once
 
   answer(method, url, headers, body) {
     this.requests.push({ method, url: url.href, headers, body: body?.toString() ?? "" });
@@ -188,7 +197,8 @@ export class FakeHost {
     const scene = this.scenes.get(id);
     if (!scene) return json(404, { error: "no such scene" });
     if (rest === "/mcp") return scene.mcp(body);
-    if (rest?.startsWith("/api/")) return scene.api(req.method, rest.slice(4), body);
+    // the same door as API_PATH in host/bxhost.py: plain names only, nothing percent-encoded
+    if (rest?.startsWith("/api")) return /^\/api(\/[\w-][\w.-]*)+(\?|$)/.test(rest) ? scene.api(req.method, rest.slice(4), body) : json(404, { error: "not found" });
     if (req.method === "DELETE") {
       this.shut(id, "deleted");
       return json(200, { ok: true });
@@ -224,6 +234,7 @@ export function world(t) {
     const u = new URL(url);
     if (u.hostname.endsWith("e2b.app")) {
       const a = e2b.answer(init.method, u, init.headers, init.body);
+      if (e2b.hold) await e2b.hold(u);
       return new Response(a.body, { status: a.status, headers: a.headers });
     }
     if (u.hostname !== "127.0.0.1") throw new Error(`a test must not reach ${u.host}`);
@@ -257,6 +268,7 @@ export function world(t) {
     wakes: [],
     settled: [],
     pendingJobs: [], // what ctx.jobs keeps over a restart
+    artifactsRoot: null, // an instance with its own place for the artifacts of all workspaces
     stateFile: path.join(home, "state", "e2b-blender", "sandboxes.json"),
     state: () => JSON.parse(fs.readFileSync(w.stateFile, "utf8")),
     artifact: (rel) => path.join(home, "workspaces", "team-a", "artifacts", rel),
@@ -286,7 +298,7 @@ export function world(t) {
         paths: {
           home,
           state: dir("state"),
-          workspaceArtifacts: (ws) => dir("workspaces", ws, "artifacts"),
+          workspaceArtifacts: (ws) => (w.artifactsRoot ? path.join(w.artifactsRoot, ws) : dir("workspaces", ws, "artifacts")),
           workspaceSkills: (ws) => dir("workspaces", ws, "skills"),
           workspaceWorkdir: (ws) => dir("workspaces", ws, "workdir"),
         },

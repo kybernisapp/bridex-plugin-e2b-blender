@@ -563,10 +563,53 @@ export default async function activate(ctx) {
   // -- files between artifacts and the sandbox ------------------------------
 
   const artifactsRoot = (ws) => ctx.paths.workspaceArtifacts(ws);
+  const workspaceRoot = (ws) => path.join(ctx.paths.home, "workspaces", ws);
   const inside = (p, root) => {
     const r = path.relative(root, p);
-    return r === "" || (!r.startsWith("..") && !path.isAbsolute(r));
+    return r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r);
   };
+  const isLink = (p) => {
+    try {
+      return fs.lstatSync(p).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+  /**
+   * Where p really is, with every link on its path followed. Its last folders may not be there yet. Null for a
+   * link that leads nowhere (a write would make the file it names) and for what cannot be looked at.
+   */
+  function realPath(p) {
+    const missing = [];
+    for (let at = p; ; at = path.dirname(at)) {
+      try {
+        return path.join(fs.realpathSync(at), ...missing);
+      } catch (e) {
+        if (!["ENOENT", "ENOTDIR"].includes(e.code) || isLink(at)) return null;
+        missing.unshift(path.basename(at));
+      }
+    }
+  }
+  /**
+   * The real path of p when it lies in one of these folders, else null. The plugin runs in the server, with its
+   * rights: an agent can make a link in its workspace that leads to any file of the server. The folders
+   * themselves may be links (artifacts on another disk), so real paths are compared with real ones.
+   */
+  function realInside(p, roots) {
+    const real = realPath(p);
+    return real && roots.map(realPath).some((root) => root && inside(real, root)) ? real : null;
+  }
+  const rootsOf = (ws) => [workspaceRoot(ws), artifactsRoot(ws)];
+  const leadsOut = (p) => new Error(`not a file in this workspace: ${p} (a link on its path leads out of it, or nowhere)`);
+
+  /** The real path to write artifacts/<rel> to. `rel` can come from an agent or from a scene. */
+  function artifactPath(ws, rel) {
+    const root = artifactsRoot(ws);
+    const real = realInside(path.join(root, rel), [root]);
+    if (!real) throw new Error(`artifacts/${rel} is not a place in this workspace's artifacts (the path or a link on it leads out of them) — give a folder inside them`);
+    return real;
+  }
+
   /**
    * A workspace file: artifacts/…, a skill's file (<skill>/scripts/x.py — the
    * shared library or the agent's own skills), a path in the task's checkout or
@@ -581,7 +624,7 @@ export default async function activate(ctx) {
   function workspaceFile(call, p) {
     const s = String(p);
     const ws = call.workspace;
-    const wsRoot = path.join(ctx.paths.home, "workspaces", ws);
+    const wsRoot = workspaceRoot(ws);
     const artRoot = artifactsRoot(ws);
     const candidates = s.startsWith("artifacts/")
       ? [path.join(artRoot, s.slice("artifacts/".length))]
@@ -595,13 +638,20 @@ export default async function activate(ctx) {
           ];
     const allowed = candidates.filter((c) => inside(c, wsRoot) || inside(c, artRoot));
     if (!allowed.length) throw new Error(`not a file in this workspace: ${s}`);
-    for (const abs of allowed) if (fs.existsSync(abs) && fs.statSync(abs).isFile()) return abs;
+    for (const abs of allowed) {
+      // before it is looked at: the answer must not tell what is there on the server
+      if (!realInside(abs, rootsOf(ws))) throw leadsOut(s);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) return abs;
+    }
     const shown = (c) => (inside(c, artRoot) ? `artifacts/${path.relative(artRoot, c)}` : path.relative(wsRoot, c));
     throw new Error(`file not found: ${s} (looked in ${allowed.map(shown).join(", ")})`);
   }
 
   async function push(box, abs, dest) {
-    const data = fs.readFileSync(abs);
+    // asked again: since the file was chosen, a slow upload before it gave time to put a link in its place
+    const real = realInside(abs, rootsOf(box.workspace));
+    if (!real) throw leadsOut(path.basename(abs));
+    const data = fs.readFileSync(real);
     await sbx(box, "PUT", `/files?path=${encodeURIComponent(dest)}`, data, true);
     return { dest, size: data.length };
   }
@@ -616,7 +666,7 @@ export default async function activate(ctx) {
   }
 
   function store(call, buf, rel, description) {
-    const abs = path.join(artifactsRoot(call.workspace), rel);
+    const abs = artifactPath(call.workspace, rel);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, buf);
     try {
@@ -1010,7 +1060,7 @@ export default async function activate(ctx) {
           const label = !skillRel.startsWith("..") && !path.isAbsolute(skillRel) ? skillRel.split(path.sep)[0] : path.basename(dir);
           remoteDir = `/work/scripts/${label}`;
           // the whole script folder with its subfolders (data next to the script used to stay
-          // behind); hidden files (.env) and dependency folders never go; unchanged files go once
+          // behind); hidden files (.env), links and dependency folders never go; unchanged files go once
           const files = [];
           const walk = (d, depth) => {
             for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -1486,10 +1536,15 @@ export default async function activate(ctx) {
             const base = String(p).replace(/\/+$/, "");
             const ls = await sbx(box, "GET", `/ls?path=${encodeURIComponent(base)}`);
             truncated ||= Boolean(ls.truncated);
-            for (const i of ls.items ?? []) plan.push({ src: i.path, rel: path.posix.relative(base, i.path) });
+            // the list comes from the scene, where any code may have written it: files elsewhere are not taken
+            const items = (ls.items ?? []).filter((i) => typeof i?.path === "string" && i.path !== base && inside(i.path, base));
+            if (items.length < (ls.items ?? []).length) log.warn(`sandbox ${box.id}: its list of a folder names files that are not in it — left out`);
+            for (const i of items) plan.push({ src: i.path, rel: path.posix.relative(base, i.path) });
           }
         }
         if (!plan.length) return text("nothing found at those paths");
+        // all of them before the first download: half a folder would look like the whole
+        for (const f of plan) artifactPath(call.workspace, path.posix.join(dest, f.rel));
         const out = [];
         for (const f of plan) {
           const r = await pull(box, call, f.src, undefined, undefined, path.posix.join(dest, f.rel));
@@ -1537,7 +1592,7 @@ export default async function activate(ctx) {
           if (c.type === "text") out.push(c.text);
           else if (c.type === "image") {
             const rel = path.posix.join(`blender/${call.taskId ?? "chat"}`, `mcp-${Date.now()}.png`);
-            const abs = path.join(artifactsRoot(call.workspace), rel);
+            const abs = artifactPath(call.workspace, rel);
             fs.mkdirSync(path.dirname(abs), { recursive: true });
             fs.writeFileSync(abs, Buffer.from(c.data, "base64"));
             ctx.artifacts.annotate(call.workspace, rel, { agent: call.agent, taskId: call.taskId ?? null, description: `Blender MCP ${args.name} image`, action: "generated" });
