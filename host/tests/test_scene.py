@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -636,6 +637,21 @@ class WithTheHost(SceneTest):
         self.assertEqual(ask(f"/scenes/{opened['id']}/api/exec", {"code": "print(6 * 7)"})["result"].strip(), "42")
         host.tick()
         self.assertEqual(ask(f"/scenes/{opened['id']}")["status"], "up")
+
+        # a background job that ends badly is not the end of the scene, its live Blender is
+        job = ask(f"/scenes/{opened['id']}/api/spawn", {"code": "import os; os.abort()", "scene": "empty", "sync_s": 30})
+        self.assertEqual(job["status"], "failed")
+        host.tick()
+        self.assertEqual(ask(f"/scenes/{opened['id']}")["status"], "up")
+        failed = ask(f"/scenes/{opened['id']}/api/exec", {"code": "import os, signal; os.kill(os.getpid(), signal.SIGKILL)", "sync_s": 30})
+        self.assertEqual(failed["status"], "failed")
+        self.assertTrue(ask(f"/scenes/{opened['id']}/api/health")["ok"])  # its API does not notice
+        self.assertTrue(wait_until(lambda: not self.launcher.alive(opened["id"])))
+        host.tick()
+        with self.assertRaises(urllib.error.HTTPError) as closed:
+            ask(f"/scenes/{opened['id']}")
+        self.assertEqual((closed.exception.code, json.loads(closed.exception.read())), (410, {"reason": "Blender stopped"}))
+        self.assertEqual((scene.processes(opened["id"]), self.launcher.alive(opened["id"])), ([], False))
 
 
 if __name__ == "__main__":

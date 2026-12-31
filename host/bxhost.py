@@ -6,7 +6,7 @@ Instances and passes their requests on.
 Every request needs "Authorization: Bearer <key>". An Instance sees only its own scenes.
 
   GET    /health                 versions, load, and whether a new scene may open
-  POST   /scenes                 {timeout, protocol, blender, mcp, metadata} -> {id, expires_at}
+  POST   /scenes                 {timeout, protocol, blender, mcp} -> {id, expires_at}
   GET    /scenes/<id>            {id, status: up|closing, reason, expires_at}
   POST   /scenes/<id>/timeout    {timeout}: seconds from now, the same answer
   DELETE /scenes/<id>            stops the scene and removes its folder
@@ -53,14 +53,14 @@ ISOLATION_EVERY_S = 3600
 ISOLATION_RETRY_S = 60  # while there is a problem
 WARM_UP_RETRY_S = 300
 CHECK_TIMEOUT_S = 2  # for a scene to answer /health or /jobs
-SILENT_CHECKS = 3  # unanswered checks in a row that mean Blender stopped
+SILENT_CHECKS = 3  # unanswered checks in a row that mean the scene's API stopped
 # the host itself is short of something: says nothing about the scene
 LOCAL_SHORTAGE = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.EADDRNOTAVAIL}
 STOP_TRIES = 3
 STOP_RETRY_S = 1
 FOLDERS_WAIT_S = 30  # for the sizes of the scenes' folders
 STOP_WAIT_S = 10  # the check loop goes on after this, the stop too
-SHUTDOWN_WAIT_S = 15  # launchd kills the service after 20
+SHUTDOWN_WAIT_S = 15  # must be shorter than ExitTimeOut in the plist of the service: then launchd kills it
 CLIENT_TIMEOUT_S = 60  # a client that neither sends nor takes data
 DRAIN_S = 30  # reading the rest of a body after the answer
 # connections: a peer without a key must not use up the files and threads of the service
@@ -88,6 +88,7 @@ class Launcher(Protocol):
     # waits until the scene is ready, up to 30 s
     def start(self, scene_id: str, api_port: int, mcp_port: int, blender_port: int) -> None: ...
     def stop(self, scene_id: str) -> None: ...  # processes and folder; may come again, and while start() still waits
+    def alive(self, scene_id: str) -> bool: ...  # does the live Blender of an open scene still run
     def size_gb(self, scene_id: str) -> float: ...
     def disk_gb(self, scene_id: str) -> float: ...  # its folder; asked only when the disk is low
     def cpu_renders(self) -> int: ...  # by all scenes since the service started
@@ -410,6 +411,14 @@ class Host:
         in_parallel(self._stop, stop, STOP_WAIT_S)
 
     def _check_scenes(self) -> None:
+        # The API of a scene is a process of its own: it goes on answering when Blender has crashed, and every
+        # call would fail. Requests in flight have nothing to wait for either.
+        with self.lock:
+            live = [s for s in self.scenes.values() if s.status in LIVE]
+        crashed = [s for s in live if not self._ask("state of Blender", lambda: self.launcher.alive(s.id), True)]
+        with self.lock:
+            crashed = [s for s in crashed if s.status in LIVE and self._mark(s, "Blender stopped")]
+        in_parallel(self._stop, crashed, STOP_WAIT_S)
         with self.lock:
             # a scene that drags out its answer has one check running, not one more every round
             idle = [s for s in self.scenes.values() if s.status in LIVE and not s.checking]

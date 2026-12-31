@@ -381,6 +381,48 @@ class Lifetime(HostTest):
         self.assertEqual(self.ask("GET", f"/scenes/{sid}"), (410, {"reason": "Blender stopped"}))
         self.assertEqual(self.health()["scenes"], 0)
 
+    def test_blender_stopped_and_its_servers_did_not(self):
+        """bridex_api.py is a process of its own: it answers, and every call fails."""
+        crashed, saving, fine = self.scene(), self.scene(), self.scene()
+        self.launcher.sizes[saving] = 17.0
+        self.host.tick()
+        self.assertEqual(self.ask("GET", f"/scenes/{saving}")[1]["status"], "closing")
+        with ThreadPoolExecutor(1) as pool:
+            slow = pool.submit(self.ask, "GET", f"/scenes/{crashed}/api/slow?s=5")  # keeps no dead scene open
+            while not [r for r in self.launcher.scenes[crashed].requests if "slow" in r[1]]:
+                time.sleep(0.01)
+            self.launcher.crashed |= {crashed, saving}
+            self.host.tick()
+            self.assertEqual(slow.result(), (410, {"reason": "Blender stopped"}))
+        for sid in (crashed, saving):
+            self.assertEqual(self.ask("GET", f"/scenes/{sid}"), (410, {"reason": "Blender stopped"}))
+            self.assertEqual(self.stops(sid), 1)
+        self.assertEqual(self.ask("GET", f"/scenes/{fine}")[1]["status"], "up")
+
+    def test_blender_stopped_while_the_scene_opened_or_closed(self):
+        self.launcher.gate.clear()
+        self.launcher.starting.clear()
+        with ThreadPoolExecutor(1) as pool:
+            opening = pool.submit(self.scene)
+            self.assertTrue(self.launcher.starting.wait(5))
+            self.host.tick()  # not asked about: only start() knows whether it is ready
+            self.launcher.gate.set()
+            sid = opening.result()
+        self.launcher.crashed.add(sid)
+        self.launcher.stop_error = RuntimeError("busy")
+        self.assertEqual(self.ask("DELETE", f"/scenes/{sid}")[0], 200)
+        self.launcher.stop_error = None
+        self.host.tick()
+        self.assertEqual(self.ask("GET", f"/scenes/{sid}"), (410, {"reason": "deleted"}))
+        self.assertEqual([l for l in self.log.lines if "Error" in l and "did not stop" not in l], [])
+
+    def test_a_launcher_that_cannot_tell_closes_nothing(self):
+        sid = self.scene()
+        with mock.patch.object(self.launcher, "alive", side_effect=OSError("no answer")):
+            for _ in range(4):
+                self.host.tick()
+        self.assertEqual(self.ask("GET", f"/scenes/{sid}")[1]["status"], "up")
+
     def test_a_silent_scene_with_a_request_in_flight_stays(self):
         sid = self.scene()
         with ThreadPoolExecutor(1) as pool:
@@ -815,6 +857,7 @@ class Script(HostTest):
             "    def start(self, sid, port, *a):\n"
             "        threading.Thread(target=HTTPServer(('127.0.0.1', port), Api).serve_forever, daemon=True).start()\n"
             "    def stop(self, sid): print('stopped', sid, flush=True)\n"
+            "    def alive(self, sid): return True\n"
             "    def size_gb(self, sid): return 1\n"
             "    def cpu_renders(self): return 0\n"
             "    def cleanup(self): pass\n"

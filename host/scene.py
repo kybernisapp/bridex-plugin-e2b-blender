@@ -380,6 +380,11 @@ class SeatbeltLauncher(Bundle):
         for folder in (*user_dirs(scene_id), self.scenes_dir / scene_id):
             remove(folder)
 
+    def alive(self, scene_id: str) -> bool:
+        with self.lock:
+            ours = self.started.get(scene_id)
+        return bool(ours) and ours[0].poll() is None  # start() begins with Blender
+
     def size_gb(self, scene_id: str) -> float:
         return sum(map(footprint, processes(scene_id))) / (1 << 30)
 

@@ -118,6 +118,7 @@ class FakeLauncher:
     def __init__(self):
         self.calls = []
         self.scenes = {}
+        self.crashed = set()  # Blender ended, the servers of the scene still answer
         self.sizes = {}
         self.folders = {}  # GB on disk, or an exception
         self.renders = 0
@@ -141,6 +142,11 @@ class FakeLauncher:
             raise self.stop_error
         if scene := self.scenes.pop(scene_id, None):
             scene.stop()
+
+    def alive(self, scene_id):
+        if scene_id not in self.scenes:
+            raise KeyError(scene_id)
+        return scene_id not in self.crashed
 
     def size_gb(self, scene_id):
         return self.sizes.get(scene_id, 1.0)
