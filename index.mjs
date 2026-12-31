@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Template } from "e2b";
-import { createCloud, createMac, Gone, readHosts } from "./backends.mjs";
+import { createCloud, createMac, Gone, readHosts, Unreachable } from "./backends.mjs";
 import { BLENDER, blenderTemplate, MCP_FOR_BLENDER, templateName } from "./template/template.mjs";
 
 /**
@@ -135,6 +135,8 @@ export default async function activate(ctx) {
   });
   const onMac = (box) => box.place === "mac"; // boxes kept by versions before 0.5 have no place: the cloud
   const placeOf = (box) => (onMac(box) ? mac : cloud);
+  /** An error for the log: why a Mac does not answer, too. */
+  const said = (e) => (e instanceof Unreachable ? `${e.message} (${e.cause})` : e.message);
   const maxLifeOf = (box) => (onMac(box) ? macMaxLifeS : maxLifeS);
 
   // -- the template in this account ------------------------------------------
@@ -517,7 +519,7 @@ export default async function activate(ctx) {
     // at its last call before the render — a 12-minute render was followed by
     // the watcher stopping the sandbox 20 s later, /work and the frames gone
     const box = Object.values(boxes).find((b) => b.id === p.boxId);
-    if (box) touch(box).catch((e) => log.warn(`extend ${box.id} after job: ${e.message}`));
+    if (box) touch(box).catch((e) => log.warn(`extend ${box.id} after job: ${said(e)}`));
     ctx.jobs.settle(trackId, ok ? { status: "succeeded", result: { elapsed_s: j.elapsed_s } } : { status: "failed", error: j?.error ?? extra });
     // the agent already read the result itself (blender_job) — a wake would only repeat it
     if (!wake) return;
@@ -582,7 +584,7 @@ export default async function activate(ctx) {
       log.info(`sandbox ${box.id}: scene saved to ${saved.rel} before stopping`);
       return saved.rel;
     } catch (e) {
-      log.warn(`autosave ${box.id}: ${e.message}`);
+      log.warn(`autosave ${box.id}: ${said(e)}`);
       return null;
     }
   }
@@ -629,7 +631,7 @@ export default async function activate(ctx) {
         }
       } catch (e) {
         if (e instanceof Gone) forget(key, box, "gone");
-        else log.warn(`watch ${box.id}: ${e.message}`);
+        else log.warn(`watch ${box.id}: ${said(e)}`);
       }
     }
   }
@@ -708,7 +710,7 @@ export default async function activate(ctx) {
         const box = boxes[key];
         if (box) {
           // idle time counts from the end of a call: a long live call or a pull no longer eats into it
-          await touch(box).catch((e) => log.warn(`extend ${box.id}: ${e.message}`));
+          await touch(box).catch((e) => log.warn(`extend ${box.id}: ${said(e)}`));
           const left = maxLifeOf(box) - (Date.now() - box.createdAt) / 1000;
           if (left < 900 && r && Array.isArray(r.content))
             r.content.push({
@@ -1319,13 +1321,15 @@ export default async function activate(ctx) {
       } catch (e) {
         saved = `could not save the scene: ${e.message}\n`;
       }
-      await placeOf(box).stop(box).catch(() => {});
       const mins = Math.round((Date.now() - box.createdAt) / 6000) / 10;
+      // the books are closed before the stop: a Mac answers only when the processes are gone, and meanwhile
+      // the poller took the scene for lost and woke the agent about a job that FAILED
       forget(key, box, "blender_stop");
       // the agent stopped it itself: a wake saying its jobs FAILED would only start a duplicate run,
       // and one saying a job finished points at files that went with the sandbox
       for (const [tid, p] of [...pending]) if (p.boxId === box.id) settle(tid, p, null, "sandbox stopped by blender_stop", { wake: false });
       for (const [jobId, w] of [...woken]) if (w.boxId === box.id) withdraw(jobId, w);
+      await placeOf(box).stop(box).catch(() => {});
       return text(`${saved}sandbox stopped after ${mins} min`);
     },
   });

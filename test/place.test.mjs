@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { createMac, Gone, Unreachable } from "../backends.mjs";
@@ -375,6 +376,57 @@ test("a call while the watcher stops an idle scene gets a new one and the way to
   assert.equal(w.usage.length, 1);
 });
 
+test("blender_stop on a Mac that takes long to stop: nobody is told that the job failed", async (t) => {
+  const w = world(t);
+  const mac = await w.host();
+  const plugin = await w.plugin({ mac_hosts: [mac.config] });
+  await plugin.call("blender_python", { code: "# long", background: true });
+  let stopped;
+  const stop = new Promise((done) => (stopped = done));
+  mac.hold = (req) => req.method === "DELETE" && stop;
+  const stopping = plugin.call("blender_stop");
+  await until("the stop", () => mac.closed.has(SCENE));
+  const next = await plugin.call("blender_python", { code: "print(1)" });
+  const passing = w.pass(10); // the poller looks after the job
+  stopped();
+  const answer = await stopping;
+  await passing;
+  assert.deepEqual(w.wakes, []);
+  assert.equal(next, ANSWERS[0]); // no notice about a lost sandbox
+  assert.equal(answer, "sandbox stopped after 0 min");
+  assert.deepEqual(w.settled.map((s) => s.error), ["sandbox stopped by blender_stop"]);
+  assert.equal(w.usage.length, 1);
+  assert.ok(w.logs.some((l) => l.includes(`${SCENE} for @modeler ended (blender_stop)`)));
+});
+
+test("an opening that failed for two calls at once does not stand in the way of the next", async (t) => {
+  const w = world(t);
+  w.e2b.built = false;
+  const mac = await w.host();
+  mac.full = "no room";
+  const plugin = await w.plugin({ mac_hosts: [mac.config] });
+  const both = () => Promise.all([plugin.call("blender_python", { code: "print(1)" }), plugin.call("blender_python", { code: "print(2)" })]);
+  for (const answer of await both()) assert.match(answer, /^error: The Blender sandbox template is being built/);
+  assert.equal(mac.count("GET /health"), 1);
+  mac.full = null;
+  assert.deepEqual((await both()).sort(), ANSWERS.slice(0, 2));
+  assert.equal(mac.count("POST /scenes"), 1);
+});
+
+test("the log says why a Mac does not answer, without its key", async (t) => {
+  const w = world(t);
+  const mac = await w.host();
+  const plugin = await w.plugin({ mac_hosts: [mac.config] });
+  await plugin.call("blender_python", { code: "# long", background: true });
+  const key = mac.token;
+  mac.token = "changed";
+  await plugin.call("blender_job"); // extends the scene at its end
+  await w.pass(20);
+  const warned = (start) => w.logs.find((l) => l.startsWith(`warn: ${start} ${SCENE}`));
+  for (const start of ["extend", "watch"]) assert.match(warned(start) ?? "", /does not answer.*\(HTTP 401\)$/);
+  assert.ok(!w.logs.join().includes(key));
+});
+
 test("a Mac taken out of the settings: its scenes are gone, their jobs end, the task goes on in the cloud", async (t) => {
   const w = world(t);
   const mac = await w.host();
@@ -471,6 +523,7 @@ test("createMac: touch, status and stop", async () => {
   now = [200, { id: SCENE, status: "closing", reason: "low memory" }];
   assert.deepEqual(await mac.status(box), { closing: true, reason: "low memory" });
   assert.equal(asked.pop().line, `GET http://192.0.2.10:8790/scenes/${SCENE}`);
+  now = [200, { ok: true }];
   await mac.stop(box);
   assert.equal(asked.pop().line, `DELETE http://192.0.2.10:8790/scenes/${SCENE}`);
 
@@ -480,9 +533,12 @@ test("createMac: touch, status and stop", async () => {
     [[401, { error: "unknown key" }], Unreachable],
     [[502, "<html>"], Unreachable],
     [new TypeError("fetch failed"), Unreachable],
+    // something else answers there
+    [[200, "<html>"], Unreachable],
+    [[200, { id: "mac-000000000002", status: "up" }], Unreachable],
   ]) {
     now = answer;
-    for (const ask of [() => mac.touch(box, 60), () => mac.status(box)])
+    for (const ask of [() => mac.touch(box, 60), () => mac.status(box), () => mac.stop(box)])
       await assert.rejects(ask, (e) => e instanceof type && (type !== Gone || e.reason === reason));
   }
   for (const ask of [() => mac.touch({ ...box, host: "mac-9" }, 60), async () => mac.endpoint({ ...box, host: "mac-9" }, "api")]) await assert.rejects(ask, Gone);
@@ -510,4 +566,35 @@ test("createMac: only a Mac that did not answer is left alone, for 60 s", async 
   now = [200, "<html>"];
   assert.equal(await asks(), 1);
   assert.equal(await asks(), 0);
+});
+
+test("createMac: opening a scene may take 40 s, not more", async (t) => {
+  const limits = [];
+  // the 40 s are over at once
+  t.mock.method(AbortSignal, "timeout", (ms) => (limits.push(ms), ms === 40_000 ? AbortSignal.abort(new DOMException("over", "TimeoutError")) : new AbortController().signal));
+  const mac = createMac({
+    hosts: [{ id: "mac-1", url: "http://192.0.2.10:8790", token: "key" }],
+    versions: { protocol: 1 }, // the others are missing on both sides, which is the same
+    fetch: async (url, { signal }) => {
+      signal.throwIfAborted();
+      return Response.json({ ok: true, protocol: 1, accepting: true });
+    },
+  });
+  assert.equal(await mac.start({}, 60), null);
+  assert.deepEqual(limits, [3_000, 40_000]);
+  assert.deepEqual(mac.lastReasons, [{ id: "mac-1", reason: "no answer in 40 s" }]);
+});
+
+test("createMac: a redirect is not followed", async (t) => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(req.url);
+    if (req.url === "/login") res.end('{"ok": true, "id": "' + SCENE + '"}');
+    else res.writeHead(302, { location: "/login" }).end();
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => (server.closeAllConnections(), server.close()));
+  const mac = createMac({ hosts: [{ id: "mac-1", url: `http://127.0.0.1:${server.address().port}`, token: "key" }], versions: {} });
+  await assert.rejects(mac.status({ id: SCENE, host: "mac-1" }), Unreachable);
+  assert.deepEqual(seen, [`/scenes/${SCENE}`]);
 });

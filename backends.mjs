@@ -17,7 +17,7 @@ export class Gone extends Error {
   }
 }
 
-/** The Mac does not answer: its scene may still be there. */
+/** The Mac does not answer: its scene may still be there. `cause`: what happened, for the log. */
 export class Unreachable extends Error {}
 
 /** `e2b(method, path, body)` asks E2B's API; its errors carry the HTTP status. */
@@ -64,6 +64,8 @@ const LEFT_ALONE_MS = 60_000;
 // the longest a host accepts
 const MAX_TIMEOUT_S = 86_400;
 
+const NOT_THE_HOST = "something else answers at its address";
+
 /** The host answered, and the answer is no. */
 class Refused extends Error {}
 
@@ -82,11 +84,13 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
         method,
         headers: { authorization: `Bearer ${host.token}`, ...(body ? { "content-type": "application/json" } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}),
+        // the host never redirects: whoever does is not the host
+        redirect: "error",
         signal: AbortSignal.timeout(limitMs),
       });
       text = await res.text();
     } catch (e) {
-      throw new Unreachable(e.name === "TimeoutError" ? `no answer in ${limitMs / 1000} s` : `no connection (${e.cause?.code ?? e.message})`);
+      throw new Unreachable(e.name === "TimeoutError" ? `no answer in ${limitMs / 1000} s` : `no connection (${e.cause?.code ?? e.cause?.message ?? e.message})`);
     }
     let data = null;
     try {
@@ -104,7 +108,7 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
       throw data.reason ? new Refused(data.reason) : new Unreachable(`HTTP ${status}`);
     };
     const health = await answer(HEALTH_MS, "GET", "/health");
-    if (!health.ok) throw new Unreachable("something else answers at its address");
+    if (!health.ok) throw new Unreachable(NOT_THE_HOST);
     for (const [key, name] of [["protocol", "protocol"], ["blender", "Blender"], ["mcp", "MCP for Blender"]])
       if (health[key] !== versions[key]) throw new Refused(`${name} ${health[key]}, needs ${versions[key]}`);
     if (!health.accepting) throw new Refused(health.reason ?? "no room");
@@ -122,10 +126,15 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
 
   async function askScene(limitMs, method, box, rest = "", body) {
     const host = hostOf(box);
-    const { status, data } = await ask(host, limitMs, method, `/scenes/${box.id}${rest}`, body).catch((e) => ({ status: e.message, data: {} }));
-    if (status === 200) return { closing: data.status === "closing", reason: data.reason ?? null };
+    // the agent reads what to do, the log also `cause`: a refused key is not a Mac that is off
+    const unreachable = (cause) => new Unreachable("the Mac running this scene does not answer — try again in a minute", { cause });
+    const { status, data } = await ask(host, limitMs, method, `/scenes/${box.id}${rest}`, body).catch((e) => {
+      throw unreachable(e.message);
+    });
     if (status === 404 || status === 410) throw new Gone(`its Mac has no scene ${box.id}`, data.reason ?? null);
-    throw new Unreachable("the Mac running this scene does not answer — try again in a minute", { cause: status });
+    if (status !== 200) throw unreachable(`HTTP ${status}`);
+    if (method === "DELETE" ? !data.ok : data.id !== box.id) throw unreachable(NOT_THE_HOST);
+    return { closing: data.status === "closing", reason: data.reason ?? null };
   }
 
   const mac = {
