@@ -73,6 +73,7 @@ const LEFT_ALONE_MS = 60_000;
 // the longest a host accepts
 const MAX_TIMEOUT_S = 86_400;
 
+const KEY_REFUSED = "HTTP 401";
 const NOT_THE_HOST = "something else answers at its address";
 
 /** The host answered, and the answer is no. */
@@ -80,6 +81,9 @@ class Refused extends Error {}
 
 /** Why a request got no answer, in words without its address or key. */
 const failure = (e, ms) => (e.name === "TimeoutError" ? `no answer in ${ms / 1000} s` : `no connection (${e.cause?.code ?? e.cause?.message ?? e.message})`);
+
+/** The reason of a host for the agent: short, without the addresses that the check of the isolation names. */
+const inShort = (reason) => (/^(a scene reaches|isolation is not proved)/.test(reason) ? "its isolation check failed" : reason.replace(/\s+/g, " ").slice(0, 100));
 
 // the agent reads what to do, the log also `cause`: a refused key is not a Mac that is off
 const unreachable = (cause) => new Unreachable("the Mac running this scene does not answer — try again in a minute", { cause });
@@ -94,11 +98,12 @@ const parsed = (text) => {
 
 /**
  * hosts: [{id, url, token}], asked in this order. versions: {protocol, blender, mcp}, what a host must have.
- * start() returns {scene, reasons}: `scene` is null when no host took it, `reasons` [{id, reason}] says why
- * those asked before did not.
+ * start() returns {scene, reasons}: `scene` is null when no host took it, `reasons` [{id, reason, brief}] says
+ * why those asked before did not: `reason` for the log, `brief` for the agent.
+ * check() asks all hosts at once -> a line about each, for a person.
  */
 export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Date.now }) {
-  const leftAlone = new Map(); // host id -> {until, reason}
+  const leftAlone = new Map(); // host id -> {until, why}
 
   async function ask(host, limitMs, method, p, body) {
     let res;
@@ -119,19 +124,26 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
     return { status: res.status, data: parsed(text) ?? {} };
   }
 
-  async function open(host, meta, timeoutS) {
-    const answer = async (...request) => {
-      const { status, data } = await ask(host, ...request);
-      if (status === 200) return data;
-      throw data.reason ? new Refused(data.reason) : new Unreachable(`HTTP ${status}`);
-    };
-    const health = await answer(HEALTH_MS, "GET", "/health");
+  async function answer(host, ...request) {
+    const { status, data } = await ask(host, ...request);
+    if (status === 200) return data;
+    throw data.reason ? new Refused(data.reason) : new Unreachable(status === 401 ? KEY_REFUSED : `HTTP ${status}`);
+  }
+
+  /** What the host says about itself when it takes new scenes, an error with the reason when it does not. */
+  async function ready(host) {
+    const health = await answer(host, HEALTH_MS, "GET", "/health");
     if (!health.ok) throw new Unreachable(NOT_THE_HOST);
     for (const [key, name] of [["protocol", "protocol"], ["blender", "Blender"], ["mcp", "MCP for Blender"]])
       if (health[key] !== versions[key]) throw new Refused(`${name} ${health[key]}, needs ${versions[key]}`);
     if (!health.accepting) throw new Refused(health.reason ?? "no room");
+    return health;
+  }
+
+  async function open(host, meta, timeoutS) {
+    await ready(host);
     // when this breaks off the scene may be open there: the host closes it when its time is over
-    const scene = await answer(OPEN_MS, "POST", "/scenes", { timeout: Math.min(timeoutS, MAX_TIMEOUT_S), ...versions, metadata: meta });
+    const scene = await answer(host, OPEN_MS, "POST", "/scenes", { timeout: Math.min(timeoutS, MAX_TIMEOUT_S), ...versions, metadata: meta });
     if (!scene.id) throw new Unreachable("it opened a scene without an id");
     return scene.id;
   }
@@ -212,18 +224,30 @@ export function createMac({ hosts, versions, fetch = globalThis.fetch, now = Dat
       for (const host of hosts) {
         const pause = leftAlone.get(host.id);
         if (pause && now() < pause.until) {
-          reasons.push({ id: host.id, reason: pause.reason });
+          reasons.push(pause.why);
           continue;
         }
         try {
           return { scene: { place: "mac", host: host.id, id: await open(host, meta, timeoutS) }, reasons };
         } catch (e) {
-          if (!(e instanceof Refused)) leftAlone.set(host.id, { until: now() + LEFT_ALONE_MS, reason: e.message });
-          reasons.push({ id: host.id, reason: e.message });
+          const why = { id: host.id, reason: e.message, brief: e instanceof Refused ? inShort(e.message) : "no answer" };
+          if (!(e instanceof Refused)) leftAlone.set(host.id, { until: now() + LEFT_ALONE_MS, why });
+          reasons.push(why);
         }
       }
       return { scene: null, reasons };
     },
+    check: () =>
+      Promise.all(
+        hosts.map(async (host) => {
+          const state = await ready(host).then(
+            // a host that does not tell its limit is not given one here
+            ({ scenes, max_scenes: max }) => `ready, ${max ? `${scenes} of ${max} scenes` : `${scenes} scene(s) open`}`,
+            (e) => (e instanceof Refused ? e.message : e.message === KEY_REFUSED ? "refuses the key of this instance" : "no answer"),
+          );
+          return `${host.id}: ${state}`;
+        }),
+      ),
     touch: (box, seconds) => askScene(ASK_MS, "POST", box, "/timeout", { timeout: Math.min(seconds, MAX_TIMEOUT_S) }),
     status: (box) => askScene(ASK_MS, "GET", box),
     stop: (box) => askScene(STOP_MS, "DELETE", box),

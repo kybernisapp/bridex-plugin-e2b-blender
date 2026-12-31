@@ -27,6 +27,10 @@ const ANSWERS = [
   "saved scene: artifacts/blender/task-1/out/chair.blend\nsandbox stopped after 0.5 min",
 ];
 
+// the first answer of a scene also says where it is (texts.test.mjs)
+const ON_MAC = "[This scene runs on a Mac with a GPU: Cycles renders use it whatever device the script sets.]\n";
+const inCloud = (reason) => `[This scene runs in the cloud without a GPU — the Mac did not take it: ${reason}.]\n`;
+
 /** One task from the first call to the stop: all the ways the plugin talks to a scene. */
 async function fullCycle(w, plugin) {
   const file = w.artifact("in/chair.png");
@@ -159,7 +163,7 @@ test("a Mac with room gets the scene and all its requests, E2B none", async (t) 
   const answers = await fullCycle(w, await w.plugin({ mac_hosts: [mac.config] }));
 
   assert.deepEqual(said(w.e2b), ["api-key GET api.e2b.app/templates"]);
-  assert.deepEqual(answers, ANSWERS);
+  assert.deepEqual(answers, [ON_MAC + ANSWERS[0], ...ANSWERS.slice(1)]);
   const EXTEND = `POST /scenes/${SCENE}/timeout`;
   assert.deepEqual(mac.lines.filter((l) => l !== EXTEND), [
     "GET /health",
@@ -211,7 +215,7 @@ for (const [name, spoil, reason] of [
     const mac = await w.host();
     const plugin = await w.plugin({ mac_hosts: [mac.config] });
     spoil(mac);
-    assert.equal(await plugin.call("blender_python", { code: "print(1)" }), ANSWERS[0]);
+    assert.equal(await plugin.call("blender_python", { code: "print(1)" }), inCloud(/^(no connection|HTTP)/.test(reason) ? "no answer" : reason) + ANSWERS[0]);
     assert.equal(w.e2b.started, 1);
     assert.equal(w.state()["team-a:task-1"].place, "cloud");
     const log = w.logs.find((l) => l.includes("mac-1"));
@@ -265,7 +269,7 @@ test("the template matters only when a scene goes to the cloud", async (t) => {
   w.e2b.built = false;
   const mac = await w.host();
   const plugin = await w.plugin({ mac_hosts: [mac.config] });
-  assert.equal(await plugin.call("blender_python", { code: "print(1)" }), ANSWERS[0]);
+  assert.equal(await plugin.call("blender_python", { code: "print(1)" }), ON_MAC + ANSWERS[0]);
   mac.full = "no room";
   assert.match(await plugin.call("blender_python", { code: "print(1)" }, "task-2"), /^error: The Blender sandbox template is being built in this instance's E2B account/);
 });
@@ -392,7 +396,7 @@ test("blender_stop on a Mac that takes long to stop: nobody is told that the job
   const answer = await stopping;
   await passing;
   assert.deepEqual(w.wakes, []);
-  assert.equal(next, ANSWERS[0]); // no notice about a lost sandbox
+  assert.equal(next, ON_MAC + ANSWERS[0]); // no notice about a lost sandbox
   assert.equal(answer, "sandbox stopped after 0 min");
   assert.deepEqual(w.settled.map((s) => s.error), ["sandbox stopped by blender_stop"]);
   assert.equal(w.usage.length, 1);
@@ -409,7 +413,7 @@ test("an opening that failed for two calls at once does not stand in the way of 
   for (const answer of await both()) assert.match(answer, /^error: The Blender sandbox template is being built/);
   assert.equal(mac.count("GET /health"), 1);
   mac.full = null;
-  assert.deepEqual((await both()).sort(), ANSWERS.slice(0, 2));
+  assert.deepEqual((await both()).map((a) => a.replace(ON_MAC, "")).sort(), ANSWERS.slice(0, 2));
   assert.equal(mac.count("POST /scenes"), 1);
 });
 
@@ -561,10 +565,10 @@ test("createMac: only a Mac that did not answer is left alone, for 60 s", async 
     return asked.length;
   };
   assert.equal(await asks(), 1);
-  assert.deepEqual(last, [{ id: "mac-1", reason: "HTTP 500" }]);
+  assert.deepEqual(last, [{ id: "mac-1", reason: "HTTP 500", brief: "no answer" }]);
   time = 59_000;
   assert.equal(await asks(), 0);
-  assert.deepEqual(last, [{ id: "mac-1", reason: "HTTP 500" }]);
+  assert.deepEqual(last, [{ id: "mac-1", reason: "HTTP 500", brief: "no answer" }]);
   time = 61_000;
   now = [503, { reason: "no room" }];
   assert.equal(await asks(), 1);
@@ -587,7 +591,7 @@ test("createMac: opening a scene may take 40 s, not more", async (t) => {
       return Response.json({ ok: true, protocol: 1, accepting: true });
     },
   });
-  assert.deepEqual(await mac.start({}, 60), { scene: null, reasons: [{ id: "mac-1", reason: "no answer in 40 s" }] });
+  assert.deepEqual(await mac.start({}, 60), { scene: null, reasons: [{ id: "mac-1", reason: "no answer in 40 s", brief: "no answer" }] });
   assert.deepEqual(limits, [3_000, 40_000]);
 });
 

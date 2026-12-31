@@ -22,6 +22,9 @@ import { BLENDER, blenderTemplate, MCP_FOR_BLENDER, templateName } from "./templ
  * every 10 min, given up after a minute of silence, and saved and closed when
  * their host asks for it.
  *
+ * The first answer of a scene says where it is, and the tool descriptions speak of
+ * Macs only when there are any.
+ *
  * The template is built by the plugin in the E2B account of the instance's
  * own key (a template belongs to one E2B team): on activation it checks for
  * the template matching this version's files and, if missing, builds it in
@@ -155,14 +158,19 @@ export default async function activate(ctx) {
   // -- where scenes live: E2B and own Macs -----------------------------------
 
   const cloud = createCloud({ e2b, template });
+  const macHosts = readHosts(cfg.mac_hosts, resolve, (m) => log.warn(m));
+  // the texts of an instance without Macs say nothing about them
+  const withMacs = macHosts.length > 0;
   const mac = createMac({
-    hosts: readHosts(cfg.mac_hosts, resolve, (m) => log.warn(m)),
+    hosts: macHosts,
     versions: { protocol: 1, blender: BLENDER, mcp: MCP_FOR_BLENDER },
   });
   const onMac = (box) => box.place === "mac"; // boxes kept by versions before 0.5 have no place: the cloud
   const placeOf = (box) => (onMac(box) ? mac : cloud);
   /** An error for the log: why a Mac does not answer, too. */
   const said = (e) => (e instanceof Unreachable ? `${e.message} (${e.cause})` : e.message);
+  /** What a scene ran on, in spend and jobs; a Mac has no template. */
+  const modelOf = (box) => (onMac(box) ? `blender-${BLENDER}` : template);
   const maxLifeOf = (box) => (onMac(box) ? macMaxLifeS : maxLifeS);
 
   // -- the template in this account ------------------------------------------
@@ -294,9 +302,11 @@ export default async function activate(ctx) {
 
   if (typeof ctx.registerCheck === "function")
     ctx.registerCheck(async () => {
-      await ensureTemplate({ retry: true, verify: true });
+      const [macs] = await Promise.all([mac.check(), ensureTemplate({ retry: true, verify: true })]);
       const why = templateNotReady();
-      return why ? { ok: false, message: why } : { ok: true, message: `template ${template} (this plugin's own, the same name in every account) is built in this E2B account and ready` };
+      const message = why ?? `template ${template} (this plugin's own, the same name in every account) is built in this E2B account and ready`;
+      // a Mac that is off does not make the check red: its scenes open in the cloud
+      return { ok: !why, message: [message, ...macs].join("\n") };
     });
   void ensureTemplate({ verify: true });
 
@@ -366,7 +376,7 @@ export default async function activate(ctx) {
         workspace: box.workspace,
         agent: box.agent,
         kind: onMac(box) ? "mac:blender" : "e2b:blender",
-        model: template,
+        model: modelOf(box),
         costUsd: onMac(box) ? 0 : (seconds / 3600) * pricePerHour,
         units: seconds,
         unit: "s",
@@ -393,7 +403,15 @@ export default async function activate(ctx) {
     persist();
     // the poller ends its jobs: with this reason on a Mac, where there are more of them than on E2B
     if (onMac(box)) for (const p of pending.values()) if (p.boxId === box.id) p.lost = reason;
-    if (reason !== "blender_stop") ended.set(key, { reason, at: Date.now(), saved: saved ?? box.savedRel ?? null, boxId: box.id, mac: onMac(box) });
+    if (reason !== "blender_stop") ended.set(key, { reason, at: Date.now(), saved: saved ?? box.savedRel ?? null, savedAt: box.fileAt, saveNote: saveNote(box), boxId: box.id, mac: onMac(box) });
+  }
+  /** What to know about the last save of a scene on a Mac: it is an earlier scene's, or changes came after it. */
+  function saveNote(box) {
+    if (!onMac(box)) return "";
+    const earlier = box.fileAt < box.createdAt ? ", from an earlier scene of this task" : "";
+    if (isSaved(box)) return earlier;
+    const mins = Math.round((box.changedAt - box.fileAt) / 60_000);
+    return `${earlier}, ${mins >= 1 ? `${mins} min` : "less than a minute"} before the last change`;
   }
   const stopped = ({ at, reason }) => {
     const mins = Math.round((Date.now() - at) / 60_000);
@@ -403,7 +421,7 @@ export default async function activate(ctx) {
   function whyNone(call) {
     const prev = ended.get(keyOf(call));
     if (!prev?.mac) return "";
-    return `\n[The previous sandbox ${stopped(prev)}. ${prev.saved ? `Its last save: ${prev.saved}` : "There is no save of it"}]`;
+    return `\n[The previous sandbox ${stopped(prev)}. ${prev.saved ? `Its last save${prev.saveNote}: ${prev.saved}` : "There is no save of it"}]`;
   }
 
   /** Restart the sandbox's own stop timer: E2B or the Mac stops it idle_s from now. */
@@ -500,6 +518,11 @@ export default async function activate(ctx) {
       lastUse: Date.now(),
       expiresAt: Date.now() + idleS * 1000,
     };
+    // told with the first answer
+    if (withMacs)
+      box.whereabouts = onMac(box)
+        ? "[This scene runs on a Mac with a GPU: Cycles renders use it whatever device the script sets.]"
+        : `[This scene runs in the cloud without a GPU — the Mac did not take it: ${reasons[0].brief}.]`;
     boxes[key] = box;
     persist();
     log.info(`sandbox ${box.id} started for @${call.agent} in ${Date.now() - t0} ms${onMac(box) ? ` on ${box.host}` : ""}`);
@@ -507,12 +530,12 @@ export default async function activate(ctx) {
     if (prev) {
       ended.delete(key);
       // still the last save of the task, until this scene has its own
-      if (onMac(box) && prev.saved) box.savedRel = prev.saved;
+      if (onMac(box) && prev.saved) Object.assign(box, { savedRel: prev.saved, fileAt: prev.savedAt });
       notices.set(
         key,
         `[A NEW sandbox was started: the previous one ${stopped(prev)}. The scene and /work are EMPTY` +
           (prev.saved
-            ? ` — its scene was saved before it stopped: ${prev.saved}. To go on from it, blender_push it and append its objects into the live scene (bpy.data.libraries.load), or run background jobs with scene="/work/in/autosave.blend"; files of /work were not saved — push again what you need.]`
+            ? ` — ${prev.saveNote ? `its last save${prev.saveNote}` : "its scene was saved before it stopped"}: ${prev.saved}. ${prev.saveNote.endsWith("change") ? "What changed after it is lost. " : ""}To go on from it, blender_push it and append its objects into the live scene (bpy.data.libraries.load), or run background jobs with scene="/work/in/autosave.blend"; files of /work were not saved — push again what you need.]`
             : ` — redo the setup and push the files again before going on.]`),
       );
     }
@@ -589,7 +612,7 @@ export default async function activate(ctx) {
     // keep the sandbox layout under /work (out/front/view0.png and out/back/view0.png
     // must not overwrite each other); files elsewhere keep their name
     const under = src.startsWith("/work/") ? src.slice("/work/".length) : path.posix.basename(src);
-    return store(call, buf, relName ?? path.posix.join(folder, under), description || `Blender (E2B sandbox, template ${template}): ${src}`);
+    return store(call, buf, relName ?? path.posix.join(folder, under), description || `Blender (${onMac(box) ? `own Mac ${box.host}` : `E2B sandbox, template ${template}`}): ${src}`);
   }
 
   function store(call, buf, rel, description) {
@@ -628,7 +651,7 @@ export default async function activate(ctx) {
       sessionKey: call.sessionKey ?? null,
       runId: call.runId ?? null,
       externalId: `${box.id}:${job.id}`,
-      model: template,
+      model: modelOf(box),
       label: `blender: ${label}`.slice(0, 120),
     });
     pending.set(trackId, { key: keyOf(call), boxId: box.id, jobId: job.id, workspace: call.workspace, agent: call.agent, sessionKey: call.sessionKey ?? null, taskId: call.taskId ?? null, label });
@@ -756,7 +779,8 @@ export default async function activate(ctx) {
       if (own) {
         box.savedAt = at;
         box.savedRel = saved.rel;
-        if (waiting) waiting.saved = saved.rel;
+        box.fileAt = at;
+        if (waiting) Object.assign(waiting, { saved: saved.rel, savedAt: at, saveNote: saveNote(box) });
       }
       log.info(`sandbox ${box.id}: scene saved to ${saved.rel}${final ? " before stopping" : ""}`);
       return saved.rel;
@@ -900,19 +924,25 @@ export default async function activate(ctx) {
   // -- tools ----------------------------------------------------------------
 
   const text = (t) => ({ content: [{ type: "text", text: t }] });
-  // every tool result of a call that had to start a NEW sandbox opens with why
+  // every tool result of a call that had to start a NEW sandbox opens with why, and with Macs the first
+  // one of every scene says where it is
   const register = (def) =>
     ctx.registerTool({
       ...def,
       async handler(args, call) {
         const r = await def.handler(args, call).finally(() => using.delete(call));
         const key = keyOf(call);
-        const notice = notices.get(key);
-        if (notice && r && Array.isArray(r.content)) {
-          notices.delete(key);
-          r.content = [{ type: "text", text: notice }, ...r.content];
-        }
         const box = boxes[key];
+        const notice = notices.get(key);
+        if (r && Array.isArray(r.content)) {
+          const news = [notice, box?.whereabouts].filter(Boolean);
+          notices.delete(key);
+          if (box?.whereabouts) {
+            delete box.whereabouts;
+            persist();
+          }
+          r.content = [...news.map((t) => ({ type: "text", text: t })), ...r.content];
+        }
         if (box) {
           // idle time counts from the end of a call: a long live call or a pull no longer eats into it
           // (a Mac that did not answer the call is not waited for once more)
@@ -945,7 +975,12 @@ export default async function activate(ctx) {
       `Run Python in Blender (bpy) in your own cloud sandbox — the scene lives across calls for this task; the first call starts the sandbox (~2 s). Give inline \`code\`, or a \`script\` file from your workspace (a skill's <skill>/scripts/x.py, artifacts/..., or a file of your task's checkout) with \`argv\` — the script's folder, subfolders included, is uploaded next to it and it runs as __main__ with sys.argv = [script, *argv]. print() output and the full traceback come back.\n` +
       `Timing — you never have to guess whether something fits: in the live scene the call waits up to ${syncS} s; if the code is still running then (a big render, a bake), it continues as a background job and you get its id — END your run, you will be woken with the result. For work that may be long (renders from several angles, exports of many files, simulations), pass background=true: a separate Blender process runs on a copy of the current scene (scene="current", or "empty", or a .blend path in the sandbox) while the live scene stays free. It too waits here up to ${syncS} s and answers like a live call when it finishes by then; only longer work detaches and wakes you when done. The copy is taken when the live scene is free — if live code is still running, the background job starts after it (scene="empty" or a .blend starts at once). Every result reports elapsed seconds — note typical durations for next time.\n` +
       `Write outputs under /work (e.g. /work/out/…), then blender_pull them into artifacts. Only the scene persists between calls, not Python variables; modules your script's folder provides are imported fresh on every run, so an edited helper takes effect.\n` +
-      `The sandbox has no GPU: render with Cycles (low samples for previews); EEVEE is very slow here. In the live scene avoid edit mode (bpy.ops.object.mode_set(mode='EDIT')) — it has crashed the sandbox: build meshes with bmesh, edit armatures with background=true, scene="empty".\n` +
+      `${
+        withMacs
+          ? `Some sandboxes have a GPU, others do not: the first answer says which one you got. One with a GPU runs on a Mac of this instance's owner; "sandbox" in these texts means it too. ` +
+            `Render with Cycles (low samples for previews); EEVEE is fast with a GPU (0.4 s for a small frame) and very slow without one. A bake uses the GPU only when the script sets scene.cycles.device = "GPU".`
+          : "The sandbox has no GPU: render with Cycles (low samples for previews); EEVEE is very slow here."
+      } In the live scene avoid edit mode (bpy.ops.object.mode_set(mode='EDIT')) — it has crashed the sandbox: build meshes with bmesh, edit armatures with background=true, scene="empty".\n` +
       `Look as you go: after each meaningful step (the blockout, proportions, a new part, UVs, the rig) take blender_preview from two or three angles and hold it against the reference before the next step — a mistake seen at the blockout costs one call, the same one found at the art gate costs a round.`,
     schema: {
       code: z.string().optional().describe("inline Python (bpy is imported for you in the live scene)"),
@@ -1245,7 +1280,8 @@ export default async function activate(ctx) {
   register({
     name: "blender_preview",
     description:
-      "Look at the live scene: a quick Cycles CPU render saved into your artifacts and returned as a picture you see right away (its path too, to hand it over). " +
+      `Look at the live scene: a quick Cycles ${withMacs ? "" : "CPU "}render` +
+      " saved into your artifacts and returned as a picture you see right away (its path too, to hand it over). " +
       'views: "camera" — the scene camera, or without one a three-quarter view framing everything — front / back / left / right / top (orthographic: proportions and silhouettes; those in one call share one scale, given in mm per px) / three_quarter; azimuth + elevation (+ lens) add "custom", a perspective view from any angle. ' +
       "objects frames just those objects or collections (the rest stays in the picture). shading: clay (the default — plain grey: form, the right look for checking a model) or silhouette (black on white: outline); material only to see textures and the scene's own lights, e.g. before handing over. Do not set up lights or Cycles samples in your own scripts to check a model — that is what this is for. game_px renders that small and enlarges it with hard pixels: how the asset reads at game size. A few seconds per view at 800 px; the scene's camera, materials and world stay as they were. " +
       `reference measures the model against one orthographic view of a reference sheet in world units, nothing re-centred or re-scaled: reference: ${REF_EXAMPLE} → a diff picture with IoU and cm for height, centre offset and width by band. The crop is that one view on plain background (labels, rulers and ground lines count as figure). ` +
@@ -1374,7 +1410,7 @@ export default async function activate(ctx) {
           if (view === "custom") detail.push(`azimuth ${az}°, elevation ${el}°${info.lens ? `, ${Math.round(info.lens)} mm` : ""}`);
           if (info.ortho_scale) scales.push({ view, m: info.ortho_scale / Math.max(r.width, r.height) });
           const name = `${path.posix.basename(r.path).replace(/\.png$/i, "")}${view === "camera" ? "" : `-${view}`}${shading === "material" ? "" : `-${shading}`}${gamePx ? `-px${gamePx}` : ""}.png`;
-          const saved = await pull(box, call, src, undefined, `Blender preview render (${[view, ...detail].join(", ")}, ${shown}, Cycles CPU) of the live scene`, path.posix.join(`blender/${call.taskId ?? "chat"}`, "previews", name));
+          const saved = await pull(box, call, src, undefined, `Blender preview render (${[view, ...detail].join(", ")}, ${shown}, Cycles ${onMac(box) ? "GPU" : "CPU"}) of the live scene`, path.posix.join(`blender/${call.taskId ?? "chat"}`, "previews", name));
           lines.push(`${view}: ${saved.rel} (${[shown, ...detail, `${r.elapsed_s} s`].join(", ")})`);
           const pic = picture(call, saved.rel);
           if (pic) content.push(pic);
@@ -1474,7 +1510,9 @@ export default async function activate(ctx) {
   register({
     name: "blender_tool",
     description:
-      "Call one tool of the MCP for Blender server (2.7) in your sandbox by name: get_scene_info {root?, query?} (one line per object, drill down), search_assets {query, source: \"polyhaven\"|\"sketchfab\"|\"polypizza\"} and import_asset (Poly Haven — free HDRIs, textures, models; Sketchfab and Poly Pizza — need their keys), look (here, without a viewport, every shading but rendered is the same Cycles preview through the camera; rendered is EEVEE on the CPU, ~30 s — blender_preview and model_look are the quicker eyes), get_addon_status. generate_3d, rig_model and the image/video/cloud-render tools need the user's own keys in the sandbox, which it does not have — for generation use Bridex's own tools (Tripo, fal). Python work goes through blender_python; to check a model, export it (glTF) and use model_look.",
+      "Call one tool of the MCP for Blender server (2.7) in your sandbox by name: get_scene_info {root?, query?} (one line per object, drill down), search_assets {query, source: \"polyhaven\"|\"sketchfab\"|\"polypizza\"} and import_asset (Poly Haven — free HDRIs, textures, models; Sketchfab and Poly Pizza — need their keys), look (here, without a viewport, every shading but rendered is the same Cycles preview through the camera; rendered is EEVEE" +
+      (withMacs ? ", ~30 s without a GPU" : " on the CPU, ~30 s") +
+      " — blender_preview and model_look are the quicker eyes), get_addon_status. generate_3d, rig_model and the image/video/cloud-render tools need the user's own keys in the sandbox, which it does not have — for generation use Bridex's own tools (Tripo, fal). Python work goes through blender_python; to check a model, export it (glTF) and use model_look.",
     schema: { name: z.string(), args: z.string().optional().describe("JSON object of the tool's arguments") },
     async handler(args, call) {
       try {
@@ -1515,7 +1553,8 @@ export default async function activate(ctx) {
   register({
     name: "blender_template",
     description:
-      "The Blender sandbox template in this instance's E2B account — every sandbox starts from it: ready, being built (first use, 5–10 min), or failed — with the end of the failed build's log. retry=true starts a failed build again, at most once in 30 min: read the log first — a cause that does not pass by itself (the account's limits, a broken step) fails the same way, and then it is a person's to fix.",
+      `The Blender sandbox template in this instance's E2B account — every sandbox ${withMacs ? "in the cloud starts from it, one on a Mac does not need it" : "starts from it"}` +
+      ": ready, being built (first use, 5–10 min), or failed — with the end of the failed build's log. retry=true starts a failed build again, at most once in 30 min: read the log first — a cause that does not pass by itself (the account's limits, a broken step) fails the same way, and then it is a person's to fix.",
     schema: { retry: z.boolean().optional().describe("start the build again after a failure") },
     async handler(args) {
       if (custom) return text(`The template ${template} is set in this plugin's settings — built outside the plugin, there is nothing to build here.`);
@@ -1544,7 +1583,7 @@ export default async function activate(ctx) {
           const fp = `/work/out/${name}`;
           const r = await sbx(box, "POST", "/exec", { code: `import bpy, os\nos.makedirs('/work/out', exist_ok=True)\nbpy.ops.wm.save_as_mainfile(filepath=${JSON.stringify(fp)}, copy=True)`, sync_s: 120 });
           if (r.status !== "done") throw new Error(r.error ?? "save failed");
-          saved = `saved scene: ${(await pull(box, call, fp, undefined, "Blender scene saved from the E2B sandbox")).rel}\n`;
+          saved = `saved scene: ${(await pull(box, call, fp, undefined, `Blender scene saved from the ${onMac(box) ? `own Mac ${box.host}` : "E2B sandbox"}`)).rel}\n`;
         }
       } catch (e) {
         // the scene the agent wants to keep may still be there in a minute

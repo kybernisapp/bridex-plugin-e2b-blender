@@ -124,6 +124,7 @@ export class FakeHost {
   closing = new Map(); // id -> reason: the host wants the place back, requests still pass
   versions = { protocol: 1, blender: BLENDER, mcp: MCP_FOR_BLENDER };
   full = null; // the reason not to accept, said by GET /health
+  load = {}; // more of the answer to GET /health
   mode = "up"; // or "silent": takes the connection and never answers; "reset": breaks it
   hold = () => {}; // (req) => a promise that the answer waits for; what was asked is done at once
   onOpen = null; // instead of opening: a function (res) that answers POST /scenes
@@ -175,7 +176,7 @@ export class FakeHost {
   #answer(req, body, res) {
     if (req.headers.authorization !== `Bearer ${this.token}`) return json(401, { error: "unknown key" });
     if (req.headers["transfer-encoding"]) return json(411, { error: "send the body with a Content-Length" });
-    if (req.url === "/health") return json(200, { ok: true, ...this.versions, scenes: this.scenes.size, jobs: 0, cpu_renders: 0, accepting: !this.full, reason: this.full });
+    if (req.url === "/health") return json(200, { ok: true, ...this.versions, scenes: this.scenes.size, jobs: 0, cpu_renders: 0, accepting: !this.full, reason: this.full, ...this.load });
     if (req.url === "/scenes") {
       if (this.onOpen) return this.onOpen(res);
       const id = `mac-${String(this.scenes.size + this.closed.size + 1).padStart(12, "0")}`;
@@ -252,6 +253,7 @@ export function world(t) {
     hurry: false,
     logs: [],
     usage: [],
+    notes: [], // what the artifacts say about themselves
     wakes: [],
     settled: [],
     pendingJobs: [], // what ctx.jobs keeps over a restart
@@ -274,6 +276,7 @@ export function world(t) {
     async plugin(config = {}) {
       const tools = new Map();
       const stops = [];
+      let check;
       const say = (level) => (m) => w.logs.push(`${level}: ${m}`);
       const dir = (...p) => path.join(home, ...p);
       await activate({
@@ -287,7 +290,7 @@ export function world(t) {
           workspaceSkills: (ws) => dir("workspaces", ws, "skills"),
           workspaceWorkdir: (ws) => dir("workspaces", ws, "workdir"),
         },
-        artifacts: { annotate() {}, mirror() {} },
+        artifacts: { annotate: (_, rel, note) => w.notes.push(`${rel}: ${note.description}`), mirror() {} },
         usage: { record: (u) => w.usage.push(u) },
         jobs: {
           track(job) {
@@ -306,13 +309,16 @@ export function world(t) {
         needsConfig: (m) => w.logs.push(`needs config: ${m}`),
         reportProblem() {},
         registerTool: (def) => tools.set(def.name, def),
-        registerCheck() {},
+        registerCheck: (f) => (check = f),
         registerStat() {},
         onShutdown: (f) => stops.push(f),
       });
       // the first look at the template is over
       await until("the template", () => e2b.requests.some((r) => r.url.endsWith("/templates")) && fs.existsSync(dir("state", "e2b-blender", "template.json")));
       return {
+        tools,
+        /** Settings, Plugins, Check. */
+        check: () => check(),
         /** The text of a tool's answer. */
         async call(name, args = {}, task = "task-1") {
           const r = await tools.get(name).handler(args, { workspace: "team-a", agent: "modeler", taskId: task, sessionKey: `session-${task}` });

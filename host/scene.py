@@ -486,8 +486,9 @@ class SeatbeltLauncher(Bundle):
             "BLENDER_BIN": self.blender, "BLENDER_USER_RESOURCES": scene / "home/blender",
             "BLENDER_SYSTEM_SCRIPTS": self.app,  # startup/bx_gpu.py
             "BLENDER_MCP_ADDON": self.app / "lib/blender_mcp/bundled/addon.py",
-            # Fewer paths at once for Cycles on the GPU, or a healthy job passes scene_max_gb. Measured
-            # with factor 1 and 0.5: 13.4 GB in 55 s and under 6 GB in 48 s; 10.8 GB, 47 s and 7.5 GB, 38 s.
+            # Fewer paths at once for Cycles on the GPU, or a healthy job passes scene_max_gb. Two jobs,
+            # each with factor 1 and then 0.5: the first took 13.4 GB and 55 s, then under 6 GB and 48 s;
+            # the second 10.8 GB and 47 s, then 7.5 GB and 38 s.
             "CYCLES_CONCURRENT_STATES_FACTOR": 0.5,
         }
 

@@ -1,0 +1,400 @@
+{
+ "tools": {
+  "blender_python": {
+   "description": "Run Python in Blender (bpy) in your own cloud sandbox — the scene lives across calls for this task; the first call starts the sandbox (~2 s). Give inline `code`, or a `script` file from your workspace (a skill's <skill>/scripts/x.py, artifacts/..., or a file of your task's checkout) with `argv` — the script's folder, subfolders included, is uploaded next to it and it runs as __main__ with sys.argv = [script, *argv]. print() output and the full traceback come back.\nTiming — you never have to guess whether something fits: in the live scene the call waits up to 150 s; if the code is still running then (a big render, a bake), it continues as a background job and you get its id — END your run, you will be woken with the result. For work that may be long (renders from several angles, exports of many files, simulations), pass background=true: a separate Blender process runs on a copy of the current scene (scene=\"current\", or \"empty\", or a .blend path in the sandbox) while the live scene stays free. It too waits here up to 150 s and answers like a live call when it finishes by then; only longer work detaches and wakes you when done. The copy is taken when the live scene is free — if live code is still running, the background job starts after it (scene=\"empty\" or a .blend starts at once). Every result reports elapsed seconds — note typical durations for next time.\nWrite outputs under /work (e.g. /work/out/…), then blender_pull them into artifacts. Only the scene persists between calls, not Python variables; modules your script's folder provides are imported fresh on every run, so an edited helper takes effect.\nThe sandbox has no GPU: render with Cycles (low samples for previews); EEVEE is very slow here. In the live scene avoid edit mode (bpy.ops.object.mode_set(mode='EDIT')) — it has crashed the sandbox: build meshes with bmesh, edit armatures with background=true, scene=\"empty\".\nLook as you go: after each meaningful step (the blockout, proportions, a new part, UVs, the rig) take blender_preview from two or three angles and hold it against the reference before the next step — a mistake seen at the blockout costs one call, the same one found at the art gate costs a round.",
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "code": {
+      "description": "inline Python (bpy is imported for you in the live scene)",
+      "type": "string"
+     },
+     "script": {
+      "description": "a .py file in your workspace: <skill>/scripts/file.py, artifacts/..., or a path in your task's checkout or working directory (relative or absolute) — its folder goes along, subfolders too",
+      "type": "string"
+     },
+     "argv": {
+      "description": "arguments for the script (sys.argv[1:])",
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "background": {
+      "description": "run in a separate `blender -b` process as a background job (long renders/exports)",
+      "type": "boolean"
+     },
+     "scene": {
+      "description": "background only: \"current\" (default — a copy of the live scene), \"empty\", or a .blend path in the sandbox",
+      "type": "string"
+     }
+    },
+    "additionalProperties": false
+   }
+  },
+  "blender_job": {
+   "description": "Background Blender jobs of this task's sandbox: status of one (job_id), cancel it (cancel=true — only background `blender -b` jobs can be cancelled; code in the live scene cannot be interrupted, stop the sandbox instead), or list all without job_id. Normally the wakeup finds you first — do not poll in a loop.",
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "job_id": {
+      "type": "string"
+     },
+     "cancel": {
+      "type": "boolean"
+     }
+    },
+    "additionalProperties": false
+   }
+  },
+  "blender_preview": {
+   "description": "Look at the live scene: a quick Cycles CPU render saved into your artifacts and returned as a picture you see right away (its path too, to hand it over). views: \"camera\" — the scene camera, or without one a three-quarter view framing everything — front / back / left / right / top (orthographic: proportions and silhouettes; those in one call share one scale, given in mm per px) / three_quarter; azimuth + elevation (+ lens) add \"custom\", a perspective view from any angle. objects frames just those objects or collections (the rest stays in the picture). shading: clay (the default — plain grey: form, the right look for checking a model) or silhouette (black on white: outline); material only to see textures and the scene's own lights, e.g. before handing over. Do not set up lights or Cycles samples in your own scripts to check a model — that is what this is for. game_px renders that small and enlarges it with hard pixels: how the asset reads at game size. A few seconds per view at 800 px; the scene's camera, materials and world stay as they were. reference measures the model against one orthographic view of a reference sheet in world units, nothing re-centred or re-scaled: reference: {image: \"artifacts/refs/sheet.png\", crop: [0, 0, 512, 1024], view: \"front\", height_m: 1.8} → a diff picture with IoU and cm for height, centre offset and width by band. The crop is that one view on plain background (labels, rulers and ground lines count as figure). Use it after every meaningful step from two or three angles (e.g. three_quarter, front, right), not only before handing over.",
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "views": {
+      "description": "default [\"camera\"]; with azimuth/elevation alone just \"custom\", with reference alone none. Up to 6 plus custom",
+      "type": "array",
+      "items": {
+       "type": "string",
+       "enum": [
+        "camera",
+        "front",
+        "back",
+        "left",
+        "right",
+        "top",
+        "three_quarter",
+        "custom"
+       ]
+      }
+     },
+     "azimuth": {
+      "description": "degrees around the subject for the \"custom\" view: 0 front (camera at -Y), 90 right (+X), 180 back, -90 left",
+      "type": "number"
+     },
+     "elevation": {
+      "description": "custom view: degrees above the horizon, -90…90 (negative: from below); default 0",
+      "type": "number"
+     },
+     "lens": {
+      "description": "custom view focal length in mm, default 50",
+      "type": "number"
+     },
+     "shading": {
+      "description": "clay (default), silhouette, or material (textures and the scene's lights)",
+      "type": "string",
+      "enum": [
+       "material",
+       "clay",
+       "silhouette"
+      ]
+     },
+     "game_px": {
+      "description": "render with this longest side, then enlarge with hard pixels to about max_size: e.g. 64 for an icon, 256 for a sprite",
+      "type": "number"
+     },
+     "objects": {
+      "description": "object or collection names (children and nested collections included): views frame just these; with reference only these render — name the model when the scene holds helpers (a floor, a reference plane). Default everything visible",
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "max_size": {
+      "description": "longest side in px, default 800 (with game_px: the size it is enlarged to)",
+      "type": "number"
+     },
+     "reference": {
+      "description": "compare with one orthographic view of a reference sheet in world units, e.g. {image: \"artifacts/refs/sheet.png\", crop: [0, 0, 512, 1024], view: \"front\", height_m: 1.8}",
+      "type": "object",
+      "properties": {
+       "image": {
+        "type": "string",
+        "description": "the sheet: artifacts/... or a file of your task's checkout"
+       },
+       "crop": {
+        "description": "[x0, y0, x1, y1] px in the image: the one view to compare (left-top, right-bottom); default the whole image",
+        "type": "array",
+        "items": {
+         "type": "number"
+        }
+       },
+       "view": {
+        "description": "the view the crop shows, default front",
+        "type": "string",
+        "enum": [
+         "front",
+         "back",
+         "left",
+         "right",
+         "top"
+        ]
+       },
+       "m_per_px": {
+        "description": "metres per sheet pixel — or height_m",
+        "type": "number"
+       },
+       "height_m": {
+        "description": "the object's real height: the figure's height on the sheet sets the scale (not for top)",
+        "type": "number"
+       },
+       "origin": {
+        "description": "[col, row] px in the crop where the world origin is: the vertical axis column and the ground line (top: the x = 0 column, y = 0 row). Default the figure's box centre column and bottom — give it for side views, which are rarely centred",
+        "type": "array",
+        "items": {
+         "type": "number"
+        }
+       },
+       "mask": {
+        "description": "white-on-black image of the figure (the image's or the crop's size), instead of finding it automatically",
+        "type": "string"
+       },
+       "tolerance": {
+        "description": "sheets without transparency: a pixel is figure when its R+G+B differ from the corner colour by more than this; 0–255, default 40",
+        "type": "number"
+       },
+       "landmarks": {
+        "description": "up to 16 points to check, e.g. the chin, a hand, the top of the head",
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "name": {
+           "type": "string"
+          },
+          "object": {
+           "type": "string",
+           "description": "the object the point belongs to"
+          },
+          "point": {
+           "description": "[x, y, z] in the object's local space, default its origin",
+           "type": "array",
+           "items": {
+            "type": "number"
+           }
+          },
+          "at": {
+           "type": "array",
+           "items": {
+            "type": "number"
+           },
+           "description": "[col, row] px in the crop where the sheet has it"
+          }
+         },
+         "required": [
+          "name",
+          "object",
+          "at"
+         ],
+         "additionalProperties": false
+        }
+       }
+      },
+      "required": [
+       "image"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "additionalProperties": false
+   }
+  },
+  "blender_push": {
+   "description": "Copy files from your workspace into the sandbox — artifacts/..., a skill's files, or files of your task's checkout or working directory (relative or absolute) — e.g. textures, references, a .blend to open. They land in `to` (default /work/in).",
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "paths": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "workspace files: artifacts/..., <skill>/..., or a path in your task's checkout / working directory"
+     },
+     "to": {
+      "description": "folder in the sandbox, default /work/in",
+      "type": "string"
+     }
+    },
+    "required": [
+     "paths"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "blender_pull": {
+   "description": "Bring files out of the sandbox into this task's artifacts (renders, .glb/.fbx/.blend exports) — with provenance, visible in the dashboard. A file lands in `to` under its own name; a folder brings everything inside it into `to` (its subfolders kept), up to 500 files — more than that, zip them in the sandbox and pull the .zip. Everything means earlier runs' files too (a failed or cancelled build's): give each build its own output folder, or clear it when a build starts. Call it before the sandbox stops: its files are gone after.",
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "paths": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "sandbox file paths or folders, e.g. /work/out/front.png or /work/out"
+     },
+     "to": {
+      "description": "artifacts subfolder, default blender/<task>",
+      "type": "string"
+     }
+    },
+    "required": [
+     "paths"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "blender_tool": {
+   "description": "Call one tool of the MCP for Blender server (2.7) in your sandbox by name: get_scene_info {root?, query?} (one line per object, drill down), search_assets {query, source: \"polyhaven\"|\"sketchfab\"|\"polypizza\"} and import_asset (Poly Haven — free HDRIs, textures, models; Sketchfab and Poly Pizza — need their keys), look (here, without a viewport, every shading but rendered is the same Cycles preview through the camera; rendered is EEVEE on the CPU, ~30 s — blender_preview and model_look are the quicker eyes), get_addon_status. generate_3d, rig_model and the image/video/cloud-render tools need the user's own keys in the sandbox, which it does not have — for generation use Bridex's own tools (Tripo, fal). Python work goes through blender_python; to check a model, export it (glTF) and use model_look.",
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "args": {
+      "description": "JSON object of the tool's arguments",
+      "type": "string"
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "blender_template": {
+   "description": "The Blender sandbox template in this instance's E2B account — every sandbox starts from it: ready, being built (first use, 5–10 min), or failed — with the end of the failed build's log. retry=true starts a failed build again, at most once in 30 min: read the log first — a cause that does not pass by itself (the account's limits, a broken step) fails the same way, and then it is a person's to fix.",
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "retry": {
+      "description": "start the build again after a failure",
+      "type": "boolean"
+     }
+    },
+    "additionalProperties": false
+   }
+  },
+  "blender_stop": {
+   "description": "Stop this task's Blender sandbox now (it also stops by itself after idle time). Pass save_blend to keep the scene: it is saved and pulled into artifacts first. Running background jobs are lost.",
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "save_blend": {
+      "description": "file name for the saved scene, e.g. tower.blend",
+      "type": "string"
+     }
+    },
+    "additionalProperties": false
+   }
+  }
+ },
+ "answers": [
+  "no sandbox for this task (it starts on the first blender_* call)",
+  "error: no sandbox for this task — nothing to pull",
+  "no sandbox running for this task",
+  "job bj-1 (live scene): done after 1 s",
+  "artifacts/in/chair.png → /work/in/chair.png (7 B)",
+  "<image>\n<image>\nfront: artifacts/blender/task-1/previews/preview-1-front-clay.png (800×600, clay, 1.5 s)\ncamera: artifacts/blender/task-1/previews/preview-1-clay.png (800×600, clay, 1.5 s)",
+  "<image>\n<image>\nfront: artifacts/blender/task-1/previews/preview-1-front.png (800×600, 1.5 s)\ncamera: artifacts/blender/task-1/previews/preview-1.png (800×600, 1.5 s)",
+  "ran get_scene_info",
+  "pulled 1 file(s) into artifacts:\nartifacts/blender/task-1/chair.png (0 KB)",
+  "bj-1 live done 1s — inline",
+  "no sandbox for this task (it starts on the first blender_* call)",
+  "error: no sandbox for this task — nothing to pull",
+  "no sandbox running for this task",
+  "[A NEW sandbox was started: the previous one stopped (idle 1200s). The scene and /work are EMPTY — its scene was saved before it stopped: artifacts/blender/task-1/autosave.blend. To go on from it, blender_push it and append its objects into the live scene (bpy.data.libraries.load), or run background jobs with scene=\"/work/in/autosave.blend\"; files of /work were not saved — push again what you need.]\nbackground job started: job bj-1. END your run now; you will be woken in this conversation when it finishes (blender_job to check or cancel).",
+  "[A NEW sandbox was started: the previous one stopped (gone). The scene and /work are EMPTY — redo the setup and push the files again before going on.]\njob bj-1 (live scene): done after 1 s",
+  "job bj-2 (live scene): done after 1 s",
+  "job bj-3 (live scene): done after 1 s",
+  "background job started: job bj-5. END your run now; you will be woken in this conversation when it finishes (blender_job to check or cancel).\n[This sandbox stops in 1 min — its longest life is 50 min. Before that its scene is saved to artifacts/blender/task-1/autosave.blend (unless code is running then); /work is not saved — blender_pull what you need now. Work that will not fit: blender_stop with save_blend, then go on in a new sandbox.]",
+  "saved scene: artifacts/blender/task-1/out/chair.blend\nsandbox stopped after 50.2 min",
+  "The template <template> is ready."
+ ],
+ "check": {
+  "ok": true,
+  "message": "template <template> (this plugin's own, the same name in every account) is built in this E2B account and ready"
+ },
+ "notes": [
+  "blender/task-1/previews/preview-1-front-clay.png: Blender preview render (front, clay, 800×600, Cycles CPU) of the live scene",
+  "blender/task-1/previews/preview-1-clay.png: Blender preview render (camera, clay, 800×600, Cycles CPU) of the live scene",
+  "blender/task-1/previews/preview-1-front.png: Blender preview render (front, 800×600, Cycles CPU) of the live scene",
+  "blender/task-1/previews/preview-1.png: Blender preview render (camera, 800×600, Cycles CPU) of the live scene",
+  "blender/task-1/chair.png: Blender (E2B sandbox, template <template>): /work/in/chair.png",
+  "blender/task-1/autosave.blend: Blender scene saved automatically before its sandbox stopped",
+  "blender/task-1/autosave.blend: Blender scene saved automatically before its sandbox stopped",
+  "blender/task-1/out/chair.blend: Blender scene saved from the E2B sandbox"
+ ],
+ "usage": [
+  {
+   "workspace": "team-a",
+   "agent": "modeler",
+   "kind": "e2b:blender",
+   "model": "<template>",
+   "costUsd": 0.10083333333333334,
+   "units": 1100,
+   "unit": "s",
+   "taskId": "task-1"
+  },
+  {
+   "workspace": "team-a",
+   "agent": "modeler",
+   "kind": "e2b:blender",
+   "model": "<template>",
+   "costUsd": 0.0018333333333333335,
+   "units": 20,
+   "unit": "s",
+   "taskId": "task-1"
+  },
+  {
+   "workspace": "team-a",
+   "agent": "modeler",
+   "kind": "e2b:blender",
+   "model": "<template>",
+   "costUsd": 0.2759166666666667,
+   "units": 3010,
+   "unit": "s",
+   "taskId": "task-1"
+  }
+ ],
+ "settled": [
+  {
+   "id": "track-1",
+   "status": "failed",
+   "error": "the sandbox stopped before the job finished (idle/max-life timeout or blender_stop) — nothing to collect"
+  },
+  {
+   "id": "track-1",
+   "status": "failed",
+   "error": "sandbox stopped by blender_stop"
+  }
+ ],
+ "wakes": [
+  {
+   "workspace": "team-a",
+   "agent": "modeler",
+   "key": "e2b-blender:bj-1",
+   "sessionKey": "session-task-1",
+   "prompt": "Blender job bj-1 (inline) FAILED — task task-1.\nthe sandbox stopped before the job finished (idle/max-life timeout or blender_stop) — nothing to collect\nThe sandbox it ran in is gone — there is nothing to fix in the script. If you already started this work again in a new sandbox, do not start it once more: blender_job lists what is running now."
+  }
+ ],
+ "building": [
+  "error: The Blender sandbox template is being built in this instance's E2B account — first use only, usually 5–10 min. Set remind_me for 10 minutes and continue then; nothing is lost.",
+  "The Blender sandbox template is being built in this instance's E2B account — first use only, usually 5–10 min. Set remind_me for 10 minutes and continue then; nothing is lost.",
+  {
+   "ok": false,
+   "message": "The Blender sandbox template is being built in this instance's E2B account — first use only, usually 5–10 min. Set remind_me for 10 minutes and continue then; nothing is lost."
+  }
+ ]
+}
