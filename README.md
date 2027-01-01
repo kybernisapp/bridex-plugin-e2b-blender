@@ -100,26 +100,33 @@ update with another Blender, scenes open in the cloud until the Mac has the new 
   per scene, two folders `bxblender-…` under `/var/folders`, where macOS keeps the caches
   and temporary files of every user; they go with the scene. The bundle and the settings
   belong to root, and it may only read them.
-- **The firewall.** The macOS sandbox closes the files of the Mac and its ports to a
-  scene, but it cannot tell the home network from the internet. The packet filter has
-  to do that, for this user. Rules for `pf`, loaded at every start of the Mac:
+- **The network.** A scene reaches its own three ports and nothing else: the macOS
+  sandbox closes all the rest. It cannot tell the home network from the internet, and
+  the packet filter, which can, lets a part of a user's connections through (about every
+  tenth in our tests). So the internet needs `web_proxy`: an HTTP proxy on this Mac, run
+  by another user, that refuses private addresses with 403, also when a name points to
+  one. Scenes find it in `https_proxy` and `http_proxy`, which curl and Python's libraries
+  follow; anything but HTTP and HTTPS has no way out. Without `web_proxy` scenes have no
+  internet.
+- **The firewall** keeps other users of the Mac and other devices away from the scenes'
+  ports, which run code without asking for a key. Rules for `pf`, loaded at every start
+  of the Mac. The first two are a second layer for what the sandbox closes:
 
   ```
   table <local> const { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, \
     169.254.0.0/16, 224.0.0.0/4, 255.255.255.255, fc00::/7, fe80::/10, ff00::/8 }
   block return out quick proto tcp from any to <local> flags S/SA user _bxblender
   block return out quick proto udp from any to <local> user _bxblender
-  # the scenes' own ports run code without asking for a key
   block return out quick on lo0 proto tcp from any to any port 18800:18899 flags S/SA user != _bxblender
   block return in quick on ! lo0 proto { tcp, udp } from any to any port 18800:18899
   ```
 
 - **`lan_probe` proves that it works.** At its start and every hour the host tries
-  these addresses from inside a scene's sandbox. Only a refusal by the packet filter
-  counts. An address that opens closes all scenes; one that is silent proves nothing,
-  and no new scene opens. So name devices that do answer other users of this Mac, by
-  IP and port, one in every network it is in (the router, for example). An empty list
-  means no scenes.
+  these addresses from inside a scene's sandbox, each one hundreds of times, and asks the
+  web proxy for them. An address that opens closes all scenes. An answer that proves
+  nothing, such as a web proxy that does not run, means no new scenes. So name devices at
+  home, by IP and port, one in every network this Mac is in (the router, for example).
+  An empty list means no scenes.
 
 ### The host
 
@@ -137,6 +144,7 @@ for about 6 min before scenes open.
   "listen": "192.0.2.10",
   "tokens": { "team-a": "<SHA-256 of the key, 64 hex digits>" },
   "lan_probe": ["192.0.2.1:80"],
+  "web_proxy": "127.0.0.1:18443",
   "log_file": "/opt/bxblender/log/host.log"
 }
 ```
@@ -146,6 +154,7 @@ for about 6 min before scenes open.
 | `listen`, `port` | —, 8790 | The address of the service. It speaks plain HTTP: listen in a VPN or behind a TLS proxy, not on the open network |
 | `tokens` | — | Name → SHA-256 of a key. One key per Bridex instance, which sees only its own scenes |
 | `lan_probe` | none | See above |
+| `web_proxy` | none | `127.0.0.1:<port>` of the proxy for the internet, see above |
 | `app_dir`, `scenes_dir` | `/opt/bxblender/app`, `/opt/bxblender/scenes` | The bundle; the scenes' folders and the compiled kernels |
 | `log_file` | stdout | Five files of 10 MB |
 | `ports_from` | 18800 | The scenes take local ports from here on, up to 6 × `max_scenes` |

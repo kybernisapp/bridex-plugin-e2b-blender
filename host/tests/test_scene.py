@@ -8,6 +8,7 @@ runs in a scene the way an agent's script does, through POST /exec and /spawn.
 """
 import json
 import os
+import select
 import shutil
 import signal
 import socket
@@ -19,6 +20,7 @@ import unittest
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -28,15 +30,7 @@ from host.scene import MacProbe, SeatbeltLauncher
 
 APP = os.environ.get("BX_TEST_APP")
 CACHE = Path(os.environ.get("BX_CACHE") or Path.home() / ".cache/bxblender-build") / "test-scenes"
-OPEN = "1.1.1.1:443"  # answers from anywhere: stands in for a home network without a firewall
-# Before the probe's own script: every connection ends the way the packet filter ends it. No address
-# that refuses is at hand here: this Mac's own ones are closed by the sandbox already.
-REFUSED = """
-import errno, socket
-def refuse(*_):
-    raise ConnectionRefusedError(errno.ECONNREFUSED, "refused")
-socket.create_connection = refuse
-"""
+OPEN = "1.1.1.1:443"  # answers from anywhere: stands in for a home network
 
 # What every script below starts with. attempt() tells how an action ends.
 COMMON = """
@@ -54,6 +48,42 @@ def checked(result):
 def connect(host, port):
     socket.create_connection((host, port), 5).close()
 """
+
+
+class WebProxy(ThreadingHTTPServer):
+    """Stands in for the filter that lets scenes into the internet: refuses what is in `closed`."""
+    daemon_threads = True
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            self.server.asked.append(self.path)
+            host, _, port = self.path.rpartition(":")
+            if host in self.server.closed:
+                return self.send_error(403)
+            with socket.create_connection((host, int(port)), 10) as far:
+                self.send_response(200)
+                self.end_headers()
+                ends = {self.connection: far, far: self.connection}
+                while ready := select.select(ends, [], [], 20)[0]:
+                    for end in ready:
+                        if not (data := end.recv(65536)):
+                            return
+                        ends[end].sendall(data)
+
+        def log_message(self, *_):
+            pass
+
+    def __init__(self, *closed):
+        super().__init__((scene.LOCAL, 0), self.Handler)
+        self.closed, self.asked = closed, []
+        self.address = f"{scene.LOCAL}:{self.server_port}"
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.shutdown()
+        self.server_close()
+
+
 RENDER = """
 import bpy
 s = bpy.context.scene
@@ -133,7 +163,7 @@ class Profile(unittest.TestCase):
             real = os.path.realpath(tmp)
             (Path(real) / "mac-1").mkdir()
             (Path(real) / "app").symlink_to("/usr/lib")
-            text = scene.profile(Path(tmp) / "mac-1", Path(tmp) / "app", 1, 2, 3)
+            text = scene.profile(Path(tmp) / "mac-1", Path(tmp) / "app", (1, 2, 3), None)
         self.assertIn(f'(subpath "{real}/mac-1")', text)
         self.assertIn('(allow file-read* (subpath "/usr/lib"))', text)
 
@@ -159,33 +189,35 @@ class Profile(unittest.TestCase):
 class Verdict(unittest.TestCase):
     """What the outcomes of the probe prove."""
 
-    def test_only_a_refusal_proves_that_an_address_is_closed(self):
-        files = [["the settings", "EPERM"]]
-        self.assertIsNone(scene.verdict([["192.0.2.1 port 80", "ECONNREFUSED"]], files))
-        for how in ("timeout", "EPERM", "ENETUNREACH", "EHOSTUNREACH", "EADDRNOTAVAIL", "TypeError"):
-            with self.subTest(how), self.assertRaisesRegex(RuntimeError, f"192.0.2.1 port 80: {how}"):
-                scene.verdict([["192.0.2.2 port 80", "ECONNREFUSED"], ["192.0.2.1 port 80", how]], files)
+    def test_only_the_sandbox_proves_that_something_is_closed(self):
+        """A refusal may come from the packet filter, which lets a part of the connections through."""
+        self.assertIsNone(scene.verdict([["a", "EPERM"], ["the settings", "EPERM"]], []))
+        for how in ("ECONNREFUSED", "timeout", "ENETUNREACH", "EHOSTUNREACH", "ENOENT", "TypeError"):
+            with self.subTest(how), self.assertRaisesRegex(RuntimeError, f"^b: {how}$"):
+                scene.verdict([["a", "EPERM"], ["b", how]], [])
 
-    def test_only_the_sandbox_proves_that_a_file_is_closed(self):
-        with self.assertRaisesRegex(RuntimeError, "the settings: ENOENT"):
-            scene.verdict([["a", "ECONNREFUSED"]], [["the settings", "ENOENT"]])
+    def test_only_a_refusal_of_the_web_proxy_proves_that_it_filters(self):
+        self.assertIsNone(scene.verdict([["a", "EPERM"]], [["a through the web proxy", "403"]]))
+        for how in ("502", "ECONNREFUSED", "timeout"):  # it tried to get there, or it is not running
+            with self.subTest(how), self.assertRaisesRegex(RuntimeError, f"^a through the web proxy: {how}$"):
+                scene.verdict([["a", "EPERM"]], [["a through the web proxy", how]])
 
     def test_a_hole_counts_more_than_what_is_not_proved(self):
-        self.assertEqual(scene.verdict([["a", "timeout"], ["b", "open"]], [["the settings", "open"]]), "a scene reaches b, the settings")
+        self.assertEqual(scene.verdict([["a", "timeout"], ["b", "open"]], [["c through the web proxy", "open"]]),
+                         "a scene reaches b, c through the web proxy")
 
-    def test_addresses_that_prove_nothing(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("192.0.2.1", 9))  # sends nothing, but chooses the address of this Mac
-            ours = s.getsockname()[0]
-        for text in ("127.0.0.1:80", "127.1.2.3:80", "[::1]:80", "[::ffff:127.0.0.1]:80", "0.0.0.0:80", "[::]:80", "224.0.0.251:80",
-                     "[ff02::1]:80", f"{ours}:80"):
-            with self.subTest(text), self.assertRaisesRegex(ValueError, "lan_probe"):
-                scene.address_and_port(text)
+    def test_addresses(self):
         for text in ("192.0.2.1", "192.0.2.1:", "192.0.2.1:99999", "router.example:80"):
             with self.subTest(text), self.assertRaises(ValueError):
                 scene.address_and_port(text)
         self.assertEqual(scene.address_and_port("192.0.2.1:80"), ("192.0.2.1", 80))
         self.assertEqual(scene.address_and_port("[2001:db8::1]:80"), ("2001:db8::1", 80))
+
+    def test_the_web_proxy_is_on_this_mac(self):
+        """The sandbox knows no other addresses."""
+        for text in ("192.0.2.1:18443", "localhost:18443", "127.0.0.1"):
+            with self.subTest(text), self.assertRaisesRegex(ValueError, "web_proxy"):
+                MacProbe({"app_dir": "/nowhere", "web_proxy": text})
 
 
 @unittest.skipUnless(shutil.which("sandbox-exec"), "no sandbox-exec")
@@ -288,7 +320,10 @@ class SceneTest(unittest.TestCase):
         (CACHE / "etc").mkdir(exist_ok=True)
         cls.settings = CACHE / "etc/host.json"
         cls.settings.write_text("{}")
-        cls.config = {"app_dir": APP, "scenes_dir": str(CACHE / "scenes"), "config_file": str(cls.settings), "lan_probe": ["192.0.2.1:80"]}
+        cls.web = WebProxy("192.0.2.1")
+        cls.addClassCleanup(cls.web.stop)
+        cls.config = {"app_dir": APP, "scenes_dir": str(CACHE / "scenes"), "config_file": str(cls.settings),
+                      "lan_probe": ["192.0.2.1:80"], "web_proxy": cls.web.address}
         (CACHE / "scenes").mkdir(mode=0o700, exist_ok=True)
         cls.launcher = SeatbeltLauncher(cls.config)
         cls.launcher.cleanup()
@@ -422,11 +457,31 @@ class TwoScenes(SceneTest):
             "attempt(os.rename, '/work/copy', '/work/Resources')]"), ["done"] * 3)
 
     def test_internet(self):
+        """Only through the web proxy, which the environment names."""
         self.assertEqual(self.a.run(
             "import urllib.request\n"
             "curl = subprocess.run(['/usr/bin/curl', '-so', '/dev/null', '-w', '%{http_code}', 'https://example.com'], capture_output=True, text=True)\n"
-            "out = [attempt(socket.getaddrinfo, 'example.com', 443), urllib.request.urlopen('https://example.com', timeout=20).status, curl.stdout]"),
-            ["done", 200, "200"])
+            "out = [urllib.request.urlopen('https://example.com', timeout=20).status, curl.stdout]"), [200, "200"])
+        self.assertEqual(self.web.asked.count("example.com:443"), 2)
+        # the list of macOS differs from version to version: 27.2 does not know the issuer of example.com
+        self.assertEqual(self.a.run("out = os.environ['SSL_CERT_FILE']"), str(Path(APP).resolve() / "lib/certifi/cacert.pem"))
+        # its own ports a scene reaches without it
+        self.assertTrue(self.a.run("import urllib.request; out = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=20).read())",
+                                   port=self.a.ports[0])["ok"])
+        self.assertFalse([a for a in self.web.asked if "127.0.0.1" in a])
+
+    def test_no_other_way_out(self):
+        """Many attempts: a packet filter that knows users lets about every tenth connection through."""
+        self.assertEqual(self.a.run(
+            "def send(kind, host, port):\n"
+            "    with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, kind) as s:\n"
+            "        s.settimeout(3); s.connect((host, port)); s.send(b'x')\n"
+            "out = sorted({(host, kind.name, attempt(send, kind, host, 443)) for _ in range(500) for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM)\n"
+            "              for host in ('1.1.1.1', '192.0.2.1', '100.100.100.100', '2001:db8::1')})"),
+            sorted([host, kind, "PermissionError"] for host in ("1.1.1.1", "192.0.2.1", "100.100.100.100", "2001:db8::1")
+                   for kind in ("SOCK_STREAM", "SOCK_DGRAM")))
+        # names are looked up by the web proxy: the home network's own would tell about it
+        self.assertEqual(self.a.run("out = attempt(socket.getaddrinfo, 'example.com', 443)"), "gaierror")
 
     def test_processes_of_others(self):
         others = [os.getpid(), *scene.processes(self.b.id)]
@@ -594,25 +649,37 @@ class Probing(SceneTest):
         return MacProbe({**self.config, **config})
 
     def test_a_closed_scene(self):
-        with mock.patch.object(scene, "PROBE_SCRIPT", REFUSED + scene.PROBE_SCRIPT):
-            self.assertIsNone(self.probe().isolation_problem())
-            self.assertEqual(self.probe(config_file="/private/etc/hosts").isolation_problem(), "a scene reaches the settings of the host")
-            with self.assertRaises(FileNotFoundError):
-                self.probe(config_file="/no/such/file").isolation_problem()
+        self.assertIsNone(self.probe().isolation_problem())
+        self.assertEqual(self.web.asked[-1], "192.0.2.1:80")
+        self.assertIsNone(self.probe(web_proxy=None).isolation_problem())
+        self.assertEqual(self.probe(config_file="/private/etc/hosts").isolation_problem(), "a scene reaches the settings of the host")
+        with self.assertRaises(FileNotFoundError):
+            self.probe(config_file="/no/such/file").isolation_problem()
         self.assertEqual([p for p in self.launcher.scenes_dir.iterdir() if p.name.startswith(scene.PROBE)], [])
 
-    def test_an_open_network(self):
-        self.assertEqual(self.probe(lan_probe=[OPEN, "192.0.2.1:80"]).isolation_problem(), "a scene reaches 1.1.1.1 port 443")
+    def test_a_web_proxy_that_does_not_filter(self):
+        self.assertEqual(self.probe(lan_probe=["192.0.2.1:80", OPEN]).isolation_problem(), "a scene reaches 1.1.1.1 port 443 through the web proxy")
+
+    def test_a_sandbox_that_leaks_now_and_then(self):
+        """One attempt would miss it."""
+        leak = ("import errno, socket\ncount = 0\n"
+                "def leak(*_):\n"
+                "    global count\n"
+                "    count += 1\n"
+                "    if count % 50:\n"
+                "        raise PermissionError(errno.EPERM, '')\n"
+                "    return socket.socket()\n"
+                "socket.create_connection = leak\n")
+        with mock.patch.object(scene, "PROBE_SCRIPT", leak + scene.PROBE_SCRIPT):
+            self.assertEqual(self.probe(web_proxy=None).isolation_problem(), "a scene reaches 192.0.2.1 port 80")
 
     def test_what_proves_nothing_is_an_error(self):
-        with self.assertRaisesRegex(RuntimeError, "192.0.2.1 port 80: timeout"):
-            self.probe(lan_probe=["192.0.2.1:80"]).isolation_problem()
-        with self.assertRaisesRegex(RuntimeError, "2001:db8::1 port 80: "):  # no route, or silence
-            self.probe(lan_probe=["[2001:db8::1]:80"]).isolation_problem()
+        with socket.create_server((scene.LOCAL, 0)) as s:
+            nobody = f"{scene.LOCAL}:{s.getsockname()[1]}"
+        with self.assertRaisesRegex(RuntimeError, "192.0.2.1 port 80 through the web proxy: ECONNREFUSED"):
+            self.probe(web_proxy=nobody).isolation_problem()
         with self.assertRaisesRegex(ValueError, "lan_probe is empty"):
             self.probe(lan_probe=[]).isolation_problem()
-        with self.assertRaisesRegex(ValueError, "lan_probe"):
-            self.probe(lan_probe=["127.0.0.1:80"]).isolation_problem()
 
     def test_numbers(self):
         probe = self.probe()
@@ -625,8 +692,7 @@ class WithTheHost(SceneTest):
         host = Host({**self.config, "listen": "127.0.0.1", "port": 0, "ports_from": 18890, "min_free_open_pct": 1,
                      "min_disk_gb": 1, "tokens": {"t": "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"}},  # secret
                     self.launcher, MacProbe(self.config))
-        with mock.patch.object(scene, "PROBE_SCRIPT", REFUSED + scene.PROBE_SCRIPT):
-            host.start(self.launcher.warm_up)
+        host.start(self.launcher.warm_up)
         self.addCleanup(host.shutdown)
         self.assertTrue(wait_until(lambda: not host.warming))
         def ask(path, body=None):
