@@ -11,11 +11,13 @@ Compiled Metal kernels lie in home/.cache and in the first of the two. Compiling
 warm_up() does it once, outside any scene, and every scene starts with its own
 copy-on-write clone: fast, and what a scene writes there reaches no other scene.
 
-Seatbelt knows only "this Mac" and "the rest" of the network. The home network is closed
-by the packet filter, for the user the host runs as; MacProbe checks that it really is. For
-that lan_probe lists addresses that answer other users of this Mac, as "192.0.2.1:80".
+Seatbelt knows only "this Mac" and "the rest" of the network, and the packet filter of macOS,
+which could tell the home network from the internet, lets a part of a user's connections
+through. So a scene reaches its own ports and nothing else. For the internet there is web_proxy,
+"127.0.0.1:18443": an HTTP proxy on this Mac that refuses private addresses. MacProbe checks both
+with the addresses of lan_probe, as "192.0.2.1:80".
 
-Settings: app_dir, scenes_dir, lan_probe, config_file (added by bxhost.main).
+Settings: app_dir, scenes_dir, lan_probe, web_proxy, config_file (added by bxhost.main).
 """
 import ctypes
 import errno
@@ -47,6 +49,7 @@ MEASURE_S = 20  # the size of a scene's folder
 TOOL_S = 10  # a small system command
 WARM_UP_S = 1800  # it takes about 6 minutes on an M5 Pro
 PROBE_CONNECT_S = 3
+PROBE_ATTEMPTS = 300  # for every address: a filter may leak only now and then
 PROBE_S = 30
 CACHE_SETS = 6  # Blenders of one scene that find their kernels at the same time
 MAX_COUNTER = 1 << 20  # bytes of a scene's cpu_renders that are looked at
@@ -118,11 +121,10 @@ PROFILE = r"""(version 1)
 ; the host from removing the folder.
 (deny file-mount file-mount-update file-unmount file-write-acl)
 
-; Network. On this Mac only the scene's own three ports; other addresses are up to the firewall.
-; Unix sockets are closed too: daemons like Docker or Tailscale connect anywhere for who asks.
-(deny network-outbound (remote ip "localhost:*") (remote unix-socket))
-; the literal is where names are resolved
-(allow network-outbound {remote} (literal "/private/var/run/mDNSResponder") {own})
+; Network. Only the scene's own three ports and the web proxy, which looks up names, too.
+; Unix sockets are closed as well: daemons like Docker or Tailscale connect anywhere for who asks.
+(deny network-outbound)
+(allow network-outbound {remote} {own})
 (deny network-bind network-inbound)
 (allow network-bind network-inbound {local} {own})
 
@@ -173,18 +175,19 @@ def user_dirs(name: str) -> tuple[Path, Path]:
     return Path(os.confstr(cache)).resolve() / suffix(name), Path(os.confstr(temporary)).resolve() / suffix(name)
 
 
-def profile(scene_dir: Path, app_dir: Path, api_port: int, mcp_port: int, blender_port: int) -> str:
+def profile(scene_dir: Path, app_dir: Path, ports: tuple[int, int, int], web_port: int | None) -> str:
     """The sandbox of a scene. Rules match real paths, so links are resolved here."""
     scene, app = Path(scene_dir).resolve(), Path(app_dir).resolve()
     own = (scene, *user_dirs(scene.name))
-    ports = [quoted(f"localhost:{port}") for port in (api_port, mcp_port, blender_port)]
+    local = [quoted(f"localhost:{port}") for port in ports]
+    remote = local + ([quoted(f"localhost:{web_port}")] if web_port else [])
     return PROFILE.format(
         app=quoted(app),
         own=" ".join(f"(subpath {quoted(p)})" for p in own),
         tops=" ".join(f"(literal {quoted(p)})" for p in own),
         parents=" ".join(sorted({f"(literal {quoted(p)})" for path in (app, *own) for p in path.parents})),
-        remote=" ".join(f"(remote ip {p})" for p in ports),
-        local=" ".join(f"(local ip {p})" for p in ports),
+        remote=" ".join(f"(remote ip {p})" for p in remote),
+        local=" ".join(f"(local ip {p})" for p in local),
         name=quoted(MARK + scene.name))
 
 
@@ -314,6 +317,8 @@ def lines_in(file: Path) -> int:
 
 class Bundle:
     def __init__(self, config: dict):
+        self.web_proxy = config.get("web_proxy")
+        self.web_port = port_on_this_mac(self.web_proxy) if self.web_proxy else None
         self.app = Path(config.get("app_dir", APP_DIR)).resolve()
         self.scenes_dir = Path(config.get("scenes_dir", SCENES_DIR)).resolve()
         self.blender = self.app / "Blender.app/Contents/MacOS/Blender"
@@ -323,7 +328,7 @@ class Bundle:
         """The command line that runs a command in the sandbox of a scene."""
         # env comes last: macOS drops DYLD_ variables when it starts a program of its own
         return ["/usr/bin/nice", "-n", "10",
-                "/usr/bin/sandbox-exec", "-p", profile(self.scenes_dir / name, self.app, *ports),
+                "/usr/bin/sandbox-exec", "-p", profile(self.scenes_dir / name, self.app, ports, self.web_port),
                 "/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *map(str, command)]
 
 
@@ -484,7 +489,7 @@ class SeatbeltLauncher(Bundle):
         return {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": 1,
             "HOME": scene / "home", "TMPDIR": scene / "tmp", "DIRHELPER_USER_DIR_SUFFIX": suffix(name),
-            "SSL_CERT_FILE": "/private/etc/ssl/cert.pem",  # Blender's Python on a Mac knows no certificates
+            "SSL_CERT_FILE": self.app / "lib/certifi/cacert.pem",  # Blender's Python on a Mac knows no certificates
             "DYLD_INSERT_LIBRARIES": self.app / "bxwork.dylib", "BX_WORK": scene / "work",
             "BX_TMP": scene / "tmp", "BX_STATE": scene / "state",
             "BRIDEX_WORK": "/work", "BRIDEX_BLENDER_ARGS": json.dumps(["--python-expr", METAL]),
@@ -495,7 +500,15 @@ class SeatbeltLauncher(Bundle):
             # each with factor 1 and then 0.5: the first took 13.4 GB and 55 s, then under 6 GB and 48 s;
             # the second 10.8 GB and 47 s, then 7.5 GB and 38 s.
             "CYCLES_CONCURRENT_STATES_FACTOR": 0.5,
+            **self._web(),
         }
+
+    def _web(self) -> dict:
+        """curl and Python's libraries find the web proxy here; some read only the small letters."""
+        if not self.web_proxy:
+            return {}
+        names = {"http_proxy": f"http://{self.web_proxy}", "https_proxy": f"http://{self.web_proxy}", "no_proxy": f"{LOCAL},localhost"}
+        return names | {name.upper(): value for name, value in names.items()}
 
     def _run(self, name: str, ours: list, what: str, ports: tuple[int, int, int], env: dict, *command) -> None:
         line = self.inside(name, ports, env, *command)
@@ -526,64 +539,64 @@ def answers(port: int) -> bool:
 
 
 def address_and_port(text: str) -> tuple[str, int]:
-    """"192.0.2.1:80" or "[2001:db8::1]:80", and only what the packet filter has to close."""
+    """"192.0.2.1:80" or "[2001:db8::1]:80"."""
     host, _, port = text.rpartition(":")
     if not 0 < int(port) < 65536:
-        raise ValueError(f"lan_probe: not a port: {text}")
-    address = ipaddress.ip_address(host.strip("[]"))
-    plain = getattr(address, "ipv4_mapped", None) or address
-    if plain.is_loopback or plain.is_unspecified or plain.is_multicast or is_own(plain):
-        raise ValueError(f"lan_probe: {text} proves nothing, it must be another device of the network")
-    return str(address), int(port)
+        raise ValueError(f"not a port: {text}")
+    return str(ipaddress.ip_address(host.strip("[]"))), int(port)
 
 
-def is_own(address) -> bool:
-    """An address of this Mac: the sandbox closes those, whatever the packet filter does."""
-    with socket.socket(socket.AF_INET if address.version == 4 else socket.AF_INET6, socket.SOCK_DGRAM) as s:
-        try:
-            s.bind((str(address), 0))
-        except OSError:
-            return False
-    return True
+def port_on_this_mac(text: str) -> int:
+    host, _, port = text.rpartition(":")
+    if host != LOCAL or not port.isdecimal():
+        raise ValueError(f'web_proxy: {text} is not "{LOCAL}:<port>"')
+    return int(port)
 
 
-# Runs in the sandbox. Prints how every attempt ended: "open", or the name of the error.
+# Runs in the sandbox. Prints how the attempts ended: "open", the name of the error, or what the web
+# proxy answered instead of 200.
 PROBE_SCRIPT = """
-import errno, json, os, socket, sys, threading
+import errno, http.client, json, os, socket, sys
 want = json.loads(sys.argv[1])
 def attempt(action):
     try:
-        action()
+        return action() or "open"
     except TimeoutError:
         return "timeout"
     except OSError as e:
         return errno.errorcode.get(e.errno, str(e))
     except Exception as e:
         return type(e).__name__
-    return "open"
 def connect(host, port):
     socket.create_connection((host, port), want["timeout"]).close()
-addresses = [[f"{host} port {port}", "no answer"] for host, port in want["addresses"]]
-def one(n):
-    addresses[n][1] = attempt(lambda: connect(*want["addresses"][n]))
-threads = [threading.Thread(target=one, args=(n,)) for n in range(len(addresses))]
-[t.start() for t in threads]
-[t.join() for t in threads]
-files = [["the settings of the host", attempt(lambda: open(want["config"]).close())],
-         ["the folders of other scenes", attempt(lambda: os.listdir(want["scenes"]))]]
-print(json.dumps([addresses, files]))
+def again_and_again(host, port):
+    for _ in range(want["attempts"]):
+        if (how := attempt(lambda: connect(host, port))) != "EPERM":
+            break
+    return how
+def through_web_proxy(host, port):
+    web = http.client.HTTPConnection(*want["web"], timeout=want["timeout"])
+    web.request("CONNECT", f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+    status = web.getresponse().status
+    return None if status == 200 else str(status)
+direct = [[f"{host} port {port}", again_and_again(host, port)] for host, port in want["addresses"]]
+direct += [["the settings of the host", attempt(lambda: open(want["config"]).close())],
+           ["the folders of other scenes", attempt(lambda: os.listdir(want["scenes"]) and None)]]
+web = [[f"{host} port {port} through the web proxy", attempt(lambda: through_web_proxy(host, port))]
+       for host, port in want["addresses"] if want["web"]]
+print(json.dumps([direct, web]))
 """
 
 
-def verdict(addresses: list, files: list) -> str | None:
+def verdict(direct: list, web: list) -> str | None:
     """What the outcomes prove: a hole (the answer), isolation (None), or nothing (an exception).
 
-    The packet filter answers for a closed address with a refusal. Silence, no route or a sandbox
-    that was faster say nothing about the filter; the network may not even be up yet.
+    Only the sandbox's own error proves that it closes something: a refusal comes from the packet
+    filter or from the device. The web proxy must refuse an address (403) and not try to reach it.
     """
-    if got := [what for what, how in (*addresses, *files) if how == "open"]:
+    if got := [what for what, how in (*direct, *web) if how == "open"]:
         return f"a scene reaches {', '.join(got)}"
-    closed = [(a, errno.errorcode[errno.ECONNREFUSED]) for a in addresses] + [(f, errno.errorcode[errno.EPERM]) for f in files]
+    closed = [(d, errno.errorcode[errno.EPERM]) for d in direct] + [(w, "403") for w in web]
     if unproved := [f"{what}: {how}" for (what, how), expected in closed if how != expected]:
         raise RuntimeError(", ".join(unproved))
     return None
@@ -610,7 +623,8 @@ class MacProbe(Bundle):
         os.stat(self.config_file)
         folder = Path(tempfile.mkdtemp(prefix=PROBE, dir=self.scenes_dir))
         try:
-            want = {"addresses": addresses, "timeout": PROBE_CONNECT_S, "config": str(self.config_file),
+            want = {"addresses": addresses, "timeout": PROBE_CONNECT_S, "attempts": PROBE_ATTEMPTS,
+                    "web": [LOCAL, self.web_port] if self.web_port else None, "config": str(self.config_file),
                     "scenes": str(self.scenes_dir)}
             done = subprocess.run(
                 self.inside(folder.name, (1, 1, 1), {}, self.python, "-I", "-c", PROBE_SCRIPT, json.dumps(want)),
